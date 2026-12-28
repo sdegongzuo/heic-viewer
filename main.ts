@@ -149,6 +149,7 @@ async function canvasToBlob(canvas: HTMLCanvasElement, hasAlpha: boolean): Promi
 function viewportPriorityFor(el: HTMLElement | null): number {
     if (!el || !el.isConnected) return Number.POSITIVE_INFINITY;
     const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return 0;
     const vh = activeWindow?.innerHeight || window.innerHeight || 900;
     // Currently visible inside viewport: highest priority (0..vh), ordered top-to-bottom.
     if (rect.bottom >= 0 && rect.top <= vh) {
@@ -162,9 +163,11 @@ function viewportPriorityFor(el: HTMLElement | null): number {
 function isElementFarOutOfView(el: HTMLElement | null): boolean {
     if (!el || !el.isConnected) return true;
     const rect = el.getBoundingClientRect();
+    // Inline wrapper spans may report 0x0 before layout settles; never treat them as scrolled away.
+    if (rect.width === 0 && rect.height === 0) return false;
     const vh = activeWindow?.innerHeight || window.innerHeight || 900;
-    // Keep decoding if within +/- 900px of viewport.
-    return rect.bottom < -900 || rect.top > vh + 900;
+    // Keep decoding if within +/- 1200px of viewport.
+    return rect.bottom < -1200 || rect.top > vh + 1200;
 }
 
 /* ========================================================================== *
@@ -256,8 +259,10 @@ interface DecodedEntry {
 
 class HeicWorkerPool {
     private workerUrl: string | null = null;
-    private wasmModulePromise: Promise<WebAssembly.Module> | null = null;
+    private wasmBytes: Uint8Array | null = null;
+    private wasmModulePromise: Promise<WebAssembly.Module | null> | null = null;
     private wasmModule: WebAssembly.Module | null = null;
+    private wasmReady = false;
     private slots: WorkerSlot[] = [];
     private queue: QueuedWorkerJob[] = [];
     private nextId = 1;
@@ -423,8 +428,10 @@ class HeicWorkerPool {
             URL.revokeObjectURL(this.workerUrl);
             this.workerUrl = null;
         }
+        this.wasmBytes = null;
         this.wasmModule = null;
         this.wasmModulePromise = null;
+        this.wasmReady = false;
     }
 
     private toDecodedOutput(res: WorkerResponse): DecodedOutput {
@@ -471,17 +478,45 @@ class HeicWorkerPool {
         return this.workerUrl;
     }
 
-    private ensureWasmModule(): Promise<WebAssembly.Module> {
-        if (this.wasmModule) return Promise.resolve(this.wasmModule);
+    private ensureWasmBytes(): Uint8Array {
+        if (!this.wasmBytes) {
+            this.wasmBytes = base64ToUint8Array(__HEIC_WASM_BASE64__);
+        }
+        return this.wasmBytes;
+    }
+
+    private ensureWasmModule(): Promise<WebAssembly.Module | null> {
+        if (this.wasmReady) return Promise.resolve(this.wasmModule);
         if (!this.wasmModulePromise) {
             this.wasmModulePromise = (async () => {
-                const bytes = base64ToUint8Array(__HEIC_WASM_BASE64__);
-                const mod = await WebAssembly.compile(bytes);
-                this.wasmModule = mod;
-                return mod;
+                const bytes = this.ensureWasmBytes();
+                try {
+                    const mod = await WebAssembly.compile(bytes);
+                    this.wasmModule = mod;
+                } catch {
+                    this.wasmModule = null;
+                }
+                this.wasmReady = true;
+                return this.wasmModule;
             })();
         }
         return this.wasmModulePromise;
+    }
+
+    private postInitToWorker(worker: Worker, mod: WebAssembly.Module | null) {
+        if (mod) {
+            try {
+                worker.postMessage({ type: 'init', wasmModule: mod });
+                return;
+            } catch {
+                // Some Electron/WebView contexts disallow cloning WebAssembly.Module to blob: workers.
+                // Fall back to transferring a copy of the raw WASM bytes.
+                this.wasmModule = null;
+            }
+        }
+        const bytes = this.ensureWasmBytes();
+        const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        worker.postMessage({ type: 'init', wasmBytes: copy }, [copy]);
     }
 
     private enqueue(
@@ -551,16 +586,16 @@ class HeicWorkerPool {
 
         this.slots.push(slot);
 
-        // Send pre-compiled WebAssembly.Module once so the worker instantiates in <5ms.
-        if (this.wasmModule) {
-            worker.postMessage({ type: 'init', wasmModule: this.wasmModule });
+        // Send pre-compiled WebAssembly.Module once (with automatic raw-bytes fallback).
+        if (this.wasmReady) {
+            this.postInitToWorker(worker, this.wasmModule);
         } else {
             void this.ensureWasmModule().then(mod => {
                 if (this.slots.includes(slot)) {
-                    worker.postMessage({ type: 'init', wasmModule: mod });
+                    this.postInitToWorker(worker, mod);
                 }
-            }).catch(() => {
-                // Error handled in enqueue().
+            }).catch(err => {
+                console.error('[HEIC Viewer] WASM init failed:', err);
             });
         }
 
@@ -591,7 +626,7 @@ class HeicWorkerPool {
     }
 
     private pump() {
-        if (!this.wasmModule) return;
+        if (!this.wasmReady) return;
 
         while (this.queue.length > 0) {
             let slot = this.slots.find(s => s.ready && !s.busy);
@@ -644,6 +679,7 @@ export default class HeicViewerPlugin extends Plugin {
 
     private intersectionObserver: IntersectionObserver | null = null;
     private observedMap = new WeakMap<Element, ObservedEmbed>();
+    private processedEmbeds = new WeakSet<HTMLElement>();
     private mutationObserver: MutationObserver | null = null;
     private pendingScanRoots = new Set<ParentNode>();
     private scanScheduled = false;
@@ -660,14 +696,23 @@ export default class HeicViewerPlugin extends Plugin {
             { rootMargin: '500px 0px' }
         );
 
-        // 2. Reading View: instant trigger without polling delay.
+        // 2. Reading View: instant trigger when already mounted (unmounted nodes are caught by MutationObserver).
         this.registerMarkdownPostProcessor(el => {
-            this.scanRoot(el);
+            if (el.isConnected) {
+                this.scanRoot(el);
+            }
         });
 
-        // 3. Live Preview / Canvas / dynamic DOM: MutationObserver batched to animation frame.
+        // 3. Live Preview / Canvas / Thino / dynamic DOM: MutationObserver batched to animation frame.
         this.mutationObserver = new MutationObserver(mutations => {
             for (const m of mutations) {
+                if (m.type === 'attributes') {
+                    const target = m.target;
+                    if (target && target.instanceOf(HTMLElement) && target.classList.contains('internal-embed')) {
+                        this.scheduleScan(target);
+                    }
+                    continue;
+                }
                 for (let i = 0; i < m.addedNodes.length; i++) {
                     const node = m.addedNodes[i];
                     if (node.nodeType !== Node.ELEMENT_NODE) continue;
@@ -681,11 +726,17 @@ export default class HeicViewerPlugin extends Plugin {
                 }
             }
         });
-        this.mutationObserver.observe(activeDocument.body, { childList: true, subtree: true });
+        this.mutationObserver.observe(activeDocument.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['src']
+        });
 
-        // 4. Workspace events as safety net when switching tabs/panes.
+        // 4. Workspace events + low-frequency safety net for third-party views (e.g., Thino/Dataview).
         this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.scheduleScan(activeDocument)));
+        this.registerInterval(window.setInterval(() => this.scanRoot(activeDocument), 1000));
 
         // Initial scan for already-open notes.
         this.scheduleScan(activeDocument);
@@ -738,14 +789,15 @@ export default class HeicViewerPlugin extends Plugin {
 
     private scanRoot(root: ParentNode) {
         const embeds: HTMLElement[] = [];
-        if (root instanceof HTMLElement && root.classList.contains('internal-embed')) {
+        if (root.instanceOf(HTMLElement) && root.classList.contains('internal-embed')) {
             embeds.push(root);
         }
         root.querySelectorAll('.internal-embed').forEach(el => {
-            if (el instanceof HTMLElement) embeds.push(el);
+            if (el.instanceOf(HTMLElement)) embeds.push(el);
         });
 
         for (const el of embeds) {
+            if (!el.isConnected) continue;
             const rawSrc = el.getAttribute('src');
             if (!rawSrc) continue;
 
@@ -756,10 +808,10 @@ export default class HeicViewerPlugin extends Plugin {
             this.ensureRendered(el, src);
 
             const visual = el.querySelector('.heic-image');
-            if (visual instanceof HTMLElement) this.applySize(el, visual);
+            if (visual && visual.instanceOf(HTMLElement)) this.applySize(el, visual);
 
             el.childNodes.forEach(child => {
-                if (!(child instanceof HTMLElement)) return;
+                if (!child.instanceOf(HTMLElement)) return;
                 if (child.hasClass('heic-own')) return;
                 if (child.getCssPropertyValue('display') === 'none') return;
                 child.setCssStyles({ display: 'none' });
@@ -784,14 +836,37 @@ export default class HeicViewerPlugin extends Plugin {
         return `${file.path}:${file.stat.mtime}:${file.stat.size}:${maxDimension}`;
     }
 
-    private ensureRendered(embed: HTMLElement, src: string) {
-        if (embed.getAttribute('data-heic') === 'done') return;
-
+    private resolveHeicFile(src: string): TFile | null {
         const activeFile = this.app.workspace.getActiveFile();
-        const file = this.app.metadataCache.getFirstLinkpathDest(src, activeFile ? activeFile.path : '');
-        if (!(file instanceof TFile)) return;
+        const sourcePath = activeFile ? activeFile.path : '';
+        const direct = this.app.metadataCache.getFirstLinkpathDest(src, sourcePath);
+        if (direct instanceof TFile) return direct;
 
-        embed.setAttribute('data-heic', 'done');
+        // Strip leading ../ or ./ for relative paths rendered in custom views (e.g. Thino/Memos) without an active file.
+        const cleaned = decodeURIComponent(src).replace(/^(?:\.\.\/|\.\/)+/, '');
+        const byCleaned = this.app.metadataCache.getFirstLinkpathDest(cleaned, sourcePath);
+        if (byCleaned instanceof TFile) return byCleaned;
+
+        const lowerCleaned = cleaned.toLowerCase();
+        const files = this.app.vault.getFiles();
+        for (const f of files) {
+            const p = f.path.toLowerCase();
+            if (p === lowerCleaned || p.endsWith('/' + lowerCleaned)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private ensureRendered(embed: HTMLElement, src: string) {
+        if (this.processedEmbeds.has(embed) && embed.querySelector('.heic-own')) return;
+
+        const file = this.resolveHeicFile(src);
+        if (!file) return;
+
+        this.processedEmbeds.add(embed);
+        // Remove any stale cloned .heic-own placeholders left over from framework innerHTML copies.
+        embed.querySelectorAll('.heic-own').forEach(node => node.remove());
 
         const maxDim = targetMaxDimensionForEmbed(embed);
         const key = this.cacheKey(file, maxDim);
@@ -1098,6 +1173,7 @@ export default class HeicViewerPlugin extends Plugin {
         canvas.setCssStyles({
             maxWidth: '100%',
             height: 'auto',
+            aspectRatio: `${width} / ${height}`,
             display: 'block',
             borderRadius: 'var(--radius-m)',
             cursor: 'zoom-in'
@@ -1285,9 +1361,9 @@ export default class HeicViewerPlugin extends Plugin {
 
     private refreshRenderedImages() {
         activeDocument.querySelectorAll('.heic-image').forEach(el => {
-            if (el instanceof HTMLElement) setInvert(el, this.settings.invertColors);
+            if (el.instanceOf(HTMLElement)) setInvert(el, this.settings.invertColors);
             const embed = el.closest('.internal-embed');
-            if (embed instanceof HTMLElement) {
+            if (embed && embed.instanceOf(HTMLElement)) {
                 setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
             }
         });
