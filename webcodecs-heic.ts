@@ -26,6 +26,7 @@ export interface ParsedHeicWebCodecs {
     mirrorAxis: null | 0 | 1;        // HEIF imir: 0 = top-bottom (horizontal mirror axis), 1 = left-right (vertical mirror axis)
     hvcc: Uint8Array;
     codec: string;
+    lumaBits: number;
     tiles: HeicTileLocation[];
     idatOffset: number;
     idatLength: number;
@@ -478,6 +479,9 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
     const codec = buildHevcCodecString(hvcc);
     if (!codec) return null;
 
+    // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord byte 17 low 3 bits = bitDepthLumaMinus8.
+    const lumaBits = hvcc.length > 17 ? (hvcc[17] & 0x07) + 8 : 8;
+
     const swapDims = rotationCCW === 90 || rotationCCW === 270;
     const displayWidth = swapDims ? rawHeight : rawWidth;
     const displayHeight = swapDims ? rawWidth : rawHeight;
@@ -496,6 +500,7 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
         mirrorAxis,
         hvcc,
         codec,
+        lumaBits,
         tiles,
         idatOffset,
         idatLength

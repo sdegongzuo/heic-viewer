@@ -289,7 +289,7 @@ class HeicWorkerPool {
         if (Platform.isMobileApp) {
             this.maxWorkers = Math.max(1, Math.min(cores, 2));
         } else {
-            this.maxWorkers = Math.max(2, Math.min(cores - 1, 6));
+            this.maxWorkers = Math.max(2, Math.min(cores - 1, 12));
         }
     }
 
@@ -298,13 +298,15 @@ class HeicWorkerPool {
     }
 
     warmup() {
-        // Start WASM compilation and first worker immediately on plugin load (do not defer to idle).
+        // Start WASM compilation immediately on plugin load, then pre-warm multiple workers on desktop
+        // so the very first large tiled HEIC hits parallel workers without cold-start ramp-up.
+        const initialWorkers = Platform.isMobileApp ? 1 : Math.min(4, this.maxWorkers);
         void this.ensureWasmModule().then(() => {
-            if (this.slots.length === 0) {
+            while (this.slots.length < initialWorkers) {
                 try {
                     this.createSlot();
                 } catch {
-                    // Ignore warmup failure; normal decode path will surface errors if needed.
+                    break;
                 }
             }
         }).catch(() => {
@@ -1153,8 +1155,25 @@ export default class HeicViewerPlugin extends Plugin {
     }
 
     private async readFileBinaryFast(file: TFile): Promise<ArrayBuffer> {
-        // Prefer fetch(getResourcePath) to stream raw binary directly over local asset HTTP,
-        // bypassing Capacitor's Base64 bridge in vault.readBinary on mobile.
+        // 1. Desktop: direct Node fs.promises.readFile from OS page cache (zero HTTP/IPC overhead).
+        if (Platform.isDesktopApp) {
+            try {
+                const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+                const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+                if (fullPath) {
+                    // eslint-disable-next-line @typescript-eslint/no-var-requires
+                    const fsPromises = (require('fs') as typeof import('fs')).promises;
+                    const nodeBuf = await fsPromises.readFile(fullPath);
+                    if (nodeBuf.byteLength > 0) {
+                        return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + nodeBuf.byteLength);
+                    }
+                }
+            } catch {
+                // Fall through to fetch / readBinary.
+            }
+        }
+        // 2. Mobile & fallback: fetch(getResourcePath) streams raw binary over local asset HTTP,
+        // bypassing Capacitor's Base64 bridge in vault.readBinary.
         try {
             const resourceUrl = this.app.vault.getResourcePath(file);
             if (resourceUrl) {
@@ -1225,9 +1244,18 @@ export default class HeicViewerPlugin extends Plugin {
             const buffer = await this.readBinaryPrefetched(file);
             if (isCancelled()) throw new JobCancelledError();
 
+            // Parse container once in pure JS (<1ms): serves both WebCodecs capability pre-check
+            // (so Windows Electron without HEVC WebCodecs skips worker buffer copy in 0ms)
+            // AND fast-path tiling metadata (skipping the serial WASM inspect round-trip!).
+            const parsed = parseHeicForWebCodecs(buffer);
+            const webCodecsSupported = parsed !== null
+                && this.webCodecs.isAvailable()
+                && await this.webCodecs.isConfigSupported(parsed);
+            if (isCancelled()) throw new JobCancelledError();
+
             // Fast path 0a: WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
             // Keeps all tile drawImage calls off the main UI thread and returns a single ImageBitmap.
-            if (this.webCodecs.isAvailable() && this.webCodecsWorker.isSupported()) {
+            if (webCodecsSupported && this.webCodecsWorker.isSupported()) {
                 const hwRes = await this.webCodecsWorker.decode(buffer, maxDimension, isCancelled);
                 if (isCancelled()) {
                     hwRes?.bitmap.close();
@@ -1258,41 +1286,66 @@ export default class HeicViewerPlugin extends Plugin {
             }
 
             // Fast path 0b: Main-thread WebCodecs hardware HEVC decoder fallback (if Worker lacks VideoDecoder/OffscreenCanvas).
-            if (this.webCodecs.isAvailable() && !this.webCodecsWorker.isSupported()) {
-                const parsed = parseHeicForWebCodecs(buffer);
-                if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
-                    if (isCancelled()) throw new JobCancelledError();
-                    const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
-                    const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
-                    const hwCtx = hwCanvas.getContext('2d');
-                    if (hwCtx) {
-                        try {
-                            const hwOk = await this.webCodecs.decodeToCanvas(
-                                buffer,
-                                parsed,
-                                hwCtx,
-                                targetW,
-                                targetH,
-                                isCancelled
-                            );
-                            if (isCancelled()) {
-                                throw new JobCancelledError();
-                            }
-                            if (hwOk) {
-                                hwCanvas.setAttribute('data-heic-painted', 'full');
-                                this.mountDisplayCanvas(embed, placeholder, hwCanvas);
-                                return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
-                            }
-                        } catch (err) {
-                            if (err instanceof JobCancelledError) throw err;
-                            // Fall through seamlessly to SIMD128 WASM + WebGL2.
+            if (webCodecsSupported && parsed && !this.webCodecsWorker.isSupported()) {
+                const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
+                const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
+                const hwCtx = hwCanvas.getContext('2d');
+                if (hwCtx) {
+                    try {
+                        const hwOk = await this.webCodecs.decodeToCanvas(
+                            buffer,
+                            parsed,
+                            hwCtx,
+                            targetW,
+                            targetH,
+                            isCancelled
+                        );
+                        if (isCancelled()) {
+                            throw new JobCancelledError();
                         }
+                        if (hwOk) {
+                            hwCanvas.setAttribute('data-heic-painted', 'full');
+                            this.mountDisplayCanvas(embed, placeholder, hwCanvas);
+                            return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
+                        }
+                    } catch (err) {
+                        if (err instanceof JobCancelledError) throw err;
+                        // Fall through seamlessly to SIMD128 WASM + WebGL2.
                     }
                 }
             }
 
-            const info = await this.pool.inspect(fileKey, buffer, getPriority);
-            if (isCancelled()) throw new JobCancelledError();
+            // Fast metadata path: for unrotated opaque HEVC grid photos at normal embed sizes (>=512px),
+            // reuse the <1ms pure-JS container parse directly to skip the serial WASM inspect round-trip.
+            let info: InspectResult;
+            if (
+                parsed &&
+                parsed.isGrid &&
+                parsed.rotationCCW === 0 &&
+                parsed.mirrorAxis === null &&
+                maxDimension >= 512
+            ) {
+                info = {
+                    width: parsed.rawWidth,
+                    height: parsed.rawHeight,
+                    hasAlpha: false,
+                    lumaBits: parsed.lumaBits,
+                    hasThumbnail: false,
+                    thumbW: 0,
+                    thumbH: 0,
+                    tiling: {
+                        numCols: parsed.cols,
+                        numRows: parsed.rows,
+                        tileW: parsed.tileWidth,
+                        tileH: parsed.tileHeight,
+                        imgW: parsed.rawWidth,
+                        imgH: parsed.rawHeight
+                    }
+                };
+            } else {
+                info = await this.pool.inspect(fileKey, buffer, getPriority);
+                if (isCancelled()) throw new JobCancelledError();
+            }
 
             const { targetW, targetH, downscaled } = computeTargetSize(info.width, info.height, maxDimension);
 
@@ -1556,8 +1609,14 @@ export default class HeicViewerPlugin extends Plugin {
         const task = (async () => {
             const buffer = await this.readBinaryPrefetched(file);
 
+            // Parse container once in pure JS (<1ms) to gate WebCodecs and skip serial WASM inspect.
+            const parsed = parseHeicForWebCodecs(buffer);
+            const webCodecsSupported = parsed !== null
+                && this.webCodecs.isAvailable()
+                && await this.webCodecs.isConfigSupported(parsed);
+
             // Try WebCodecs hardware decoder (worker first, then main-thread fallback) for 4K lightbox zoom-in.
-            if (this.webCodecs.isAvailable() && this.webCodecsWorker.isSupported()) {
+            if (webCodecsSupported && this.webCodecsWorker.isSupported()) {
                 const hwRes = await this.webCodecsWorker.decode(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, () => false);
                 if (hwRes) {
                     const canvas = activeDocument.createElement('canvas');
@@ -1575,38 +1634,56 @@ export default class HeicViewerPlugin extends Plugin {
                     hwRes.bitmap.close();
                 }
             }
-            if (this.webCodecs.isAvailable() && !this.webCodecsWorker.isSupported()) {
-                const parsed = parseHeicForWebCodecs(buffer);
-                if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
-                    const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
-                    const canvas = activeDocument.createElement('canvas');
-                    canvas.width = targetW;
-                    canvas.height = targetH;
-                    const ctx = canvas.getContext('2d');
-                    if (ctx) {
-                        try {
-                            const hwOk = await this.webCodecs.decodeToCanvas(
-                                buffer,
-                                parsed,
-                                ctx,
-                                targetW,
-                                targetH,
-                                () => false
-                            );
-                            if (hwOk) {
-                                const blob = await this.encodeCanvasOffMainThread(canvas, false);
-                                const fullUrl = URL.createObjectURL(blob);
-                                entry.fullUrl = fullUrl;
-                                return fullUrl;
-                            }
-                        } catch {
-                            // Fall through to WASM.
+            if (webCodecsSupported && parsed && !this.webCodecsWorker.isSupported()) {
+                const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
+                const canvas = activeDocument.createElement('canvas');
+                canvas.width = targetW;
+                canvas.height = targetH;
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    try {
+                        const hwOk = await this.webCodecs.decodeToCanvas(
+                            buffer,
+                            parsed,
+                            ctx,
+                            targetW,
+                            targetH,
+                            () => false
+                        );
+                        if (hwOk) {
+                            const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                            const fullUrl = URL.createObjectURL(blob);
+                            entry.fullUrl = fullUrl;
+                            return fullUrl;
                         }
+                    } catch {
+                        // Fall through to WASM.
                     }
                 }
             }
 
-            const info = await this.pool.inspect(fileKey, buffer, () => -1000);
+            let info: InspectResult;
+            if (parsed && parsed.isGrid && parsed.rotationCCW === 0 && parsed.mirrorAxis === null) {
+                info = {
+                    width: parsed.rawWidth,
+                    height: parsed.rawHeight,
+                    hasAlpha: false,
+                    lumaBits: parsed.lumaBits,
+                    hasThumbnail: false,
+                    thumbW: 0,
+                    thumbH: 0,
+                    tiling: {
+                        numCols: parsed.cols,
+                        numRows: parsed.rows,
+                        tileW: parsed.tileWidth,
+                        tileH: parsed.tileHeight,
+                        imgW: parsed.rawWidth,
+                        imgH: parsed.rawHeight
+                    }
+                };
+            } else {
+                info = await this.pool.inspect(fileKey, buffer, () => -1000);
+            }
             const { targetW, targetH } = computeTargetSize(info.width, info.height, LIGHTBOX_ZOOM_MAX_DIMENSION);
 
             let blob: Blob;
