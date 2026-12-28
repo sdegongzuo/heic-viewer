@@ -7,14 +7,30 @@ import { builtinModules } from "module";
 const prod = (process.argv[2] === "production");
 
 async function build() {
-  // 1. Read raw libheif.wasm once so main.ts can WebAssembly.compile() once and share the module across all workers.
-  const wasmPath = path.resolve("node_modules/libheif-js/libheif-wasm/libheif.wasm");
+  // 1. Prefer SIMD128-compiled libheif if present in vendor/libheif-simd/, otherwise fall back to npm libheif-js.
+  const simdDir = path.resolve("vendor/libheif-simd");
+  const simdWasm = path.join(simdDir, "libheif.wasm");
+  const simdJs = path.join(simdDir, "libheif.js");
+  const useSimd = fs.existsSync(simdWasm) && fs.existsSync(simdJs);
+
+  const wasmPath = useSimd
+    ? simdWasm
+    : path.resolve("node_modules/libheif-js/libheif-wasm/libheif.wasm");
+  const libheifJsPath = useSimd
+    ? simdJs
+    : path.resolve("node_modules/libheif-js/libheif-wasm/libheif.js");
+
+  console.log(`[heic-viewer] Using ${useSimd ? "SIMD128" : "baseline"} libheif WASM: ${path.relative(process.cwd(), wasmPath)}`);
+
   const wasmBase64 = fs.readFileSync(wasmPath).toString("base64");
 
   // 2. Bundle worker.ts (uses libheif.js glue without embedded base64 WASM) into a compact inline IIFE string.
-  const emptyNodeBuiltinsPlugin = {
-    name: "empty-node-builtins",
+  const libheifAndNodeStubsPlugin = {
+    name: "libheif-and-node-stubs",
     setup(build) {
+      build.onResolve({ filter: /^libheif-js\/libheif-wasm\/libheif\.js$/ }, () => ({
+        path: libheifJsPath,
+      }));
       build.onResolve({ filter: /^(fs|path|crypto|url)$/ }, (args) => ({
         path: args.path,
         namespace: "empty-node-builtin",
@@ -35,7 +51,7 @@ async function build() {
     target: "es2020",
     minify: prod,
     treeShaking: true,
-    plugins: [emptyNodeBuiltinsPlugin],
+    plugins: [libheifAndNodeStubsPlugin],
     logLevel: "info",
   });
 
