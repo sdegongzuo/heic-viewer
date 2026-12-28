@@ -195,8 +195,8 @@ function isElementFarOutOfView(el: HTMLElement | null): boolean {
     // Inline wrapper spans may report 0x0 before layout settles; never treat them as scrolled away.
     if (rect.width === 0 && rect.height === 0) return false;
     const vh = activeWindow?.innerHeight || window.innerHeight || 900;
-    // Keep decoding if within +/- 1200px of viewport.
-    return rect.bottom < -1200 || rect.top > vh + 1200;
+    // Keep decoding if within +/- 1800px of viewport (matches 1000px prefetch rootMargin with safe buffer).
+    return rect.bottom < -1800 || rect.top > vh + 1800;
 }
 
 /* ========================================================================== *
@@ -329,7 +329,7 @@ class HeicWorkerPool {
     warmup() {
         // Start WASM compilation immediately on plugin load, then pre-warm multiple workers on desktop
         // so the very first large tiled HEIC hits parallel workers without cold-start ramp-up.
-        const initialWorkers = Platform.isMobileApp ? 1 : Math.min(4, this.maxWorkers);
+        const initialWorkers = Platform.isMobileApp ? 1 : Math.min(8, this.maxWorkers);
         void this.ensureWasmModule().then(() => {
             while (this.slots.length < initialWorkers) {
                 try {
@@ -943,10 +943,10 @@ export default class HeicViewerPlugin extends Plugin {
         }
         this.addSettingTab(new HeicSettingTab(this.app, this));
 
-        // 1. Single shared IntersectionObserver with generous prefetch margin.
+        // 1. Single shared IntersectionObserver with 1-screen-ahead prefetch margin.
         this.intersectionObserver = new IntersectionObserver(
             entries => this.handleIntersections(entries),
-            { rootMargin: '500px 0px' }
+            { rootMargin: '1000px 0px' }
         );
 
         // 2. Reading View: instant trigger when already mounted (unmounted nodes are caught by MutationObserver).
@@ -1192,7 +1192,7 @@ export default class HeicViewerPlugin extends Plugin {
         // skip the IntersectionObserver round-trip and start I/O + decoding immediately.
         const rect = placeholder.getBoundingClientRect();
         const vh = activeWindow?.innerHeight || window.innerHeight || 900;
-        if (rect.height > 0 && rect.bottom >= -500 && rect.top <= vh + 500) {
+        if (rect.height > 0 && rect.bottom >= -1000 && rect.top <= vh + 1000) {
             obsEntry.started = true;
             placeholder.setText('Decoding HEIC…');
             void this.readBinaryPrefetched(file);
@@ -1416,6 +1416,33 @@ export default class HeicViewerPlugin extends Plugin {
                 const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
                 const hwCtx = get2DContext(hwCanvas, colorSpace);
                 if (hwCtx) {
+                    let fullMounted = false;
+                    const thumbRef: { el: HTMLCanvasElement | null } = { el: null };
+
+                    // Instant ~20ms progressive preview from embedded single-tile thumbnail (thmb)
+                    // while full-resolution tiles decode in parallel, then swap cleanly to crisp full image.
+                    if (parsed.isGrid && parsed.thumbnail) {
+                        const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, false, key, false);
+                        const previewCtx = get2DContext(preview, colorSpace);
+                        if (previewCtx) {
+                            void this.webCodecs.decodeThumbnailToCanvas(
+                                buffer,
+                                parsed,
+                                previewCtx,
+                                targetW,
+                                targetH,
+                                () => fullMounted || isCancelled()
+                            ).then(ok => {
+                                if (ok && !fullMounted && !isCancelled() && embed.isConnected) {
+                                    thumbRef.el = preview;
+                                    this.mountDisplayCanvas(embed, placeholder, preview);
+                                }
+                            }).catch(() => {
+                                // Ignore thumbnail preview failure; full decode continues unaffected.
+                            });
+                        }
+                    }
+
                     try {
                         const hwOk = await this.webCodecs.decodeToCanvas(
                             buffer,
@@ -1429,14 +1456,21 @@ export default class HeicViewerPlugin extends Plugin {
                             throw new JobCancelledError();
                         }
                         if (hwOk) {
+                            fullMounted = true;
                             hwCanvas.setAttribute('data-heic-painted', 'full');
-                            this.mountDisplayCanvas(embed, placeholder, hwCanvas);
+                            this.mountDisplayCanvas(embed, thumbRef.el && thumbRef.el.isConnected ? thumbRef.el : placeholder, hwCanvas);
+                            if (thumbRef.el && thumbRef.el.isConnected) thumbRef.el.remove();
                             return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
                         }
                     } catch (err) {
-                        if (err instanceof JobCancelledError) throw err;
+                        if (err instanceof JobCancelledError) {
+                            fullMounted = true;
+                            if (thumbRef.el && thumbRef.el.isConnected) thumbRef.el.remove();
+                            throw err;
+                        }
                         // Fall through seamlessly to SIMD128 WASM + WebGL2.
                     }
+                    if (thumbRef.el && thumbRef.el.isConnected) thumbRef.el.remove();
                 }
             }
 
@@ -1455,9 +1489,9 @@ export default class HeicViewerPlugin extends Plugin {
                     height: parsed.rawHeight,
                     hasAlpha: false,
                     lumaBits: parsed.lumaBits,
-                    hasThumbnail: false,
-                    thumbW: 0,
-                    thumbH: 0,
+                    hasThumbnail: parsed.thumbnail !== null,
+                    thumbW: parsed.thumbnail?.displayWidth ?? 0,
+                    thumbH: parsed.thumbnail?.displayHeight ?? 0,
                     tiling: {
                         numCols: parsed.cols,
                         numRows: parsed.rows,
@@ -1490,7 +1524,34 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
             let tiledSuccess = false;
+            let wasmFullMounted = false;
+            const wasmThumbRef: { el: HTMLCanvasElement | null } = { el: null };
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
+                // Progressive ~20ms thumbnail preview on desktop WASM while full-res rows decode in parallel.
+                if (info.hasThumbnail) {
+                    const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, info.hasAlpha, key, false);
+                    const previewCtx = get2DContext(preview, colorSpace);
+                    if (previewCtx) {
+                        void this.pool.decodeThumbnail(
+                            fileKey,
+                            buffer,
+                            Math.min(512, maxDimension),
+                            () => getPriority() - 500,
+                            () => wasmFullMounted || isCancelled()
+                        ).then(thumbOut => {
+                            if (wasmFullMounted || isCancelled() || !embed.isConnected) {
+                                thumbOut.bitmap?.close();
+                                return;
+                            }
+                            this.drawOutputToCanvas(previewCtx, thumbOut, targetW, targetH);
+                            wasmThumbRef.el = preview;
+                            this.mountDisplayCanvas(embed, placeholder, preview);
+                        }).catch(() => {
+                            // Ignore thumbnail preview failure; full decode continues unaffected.
+                        });
+                    }
+                }
+
                 try {
                     await this.pool.decodeTiledParallel(
                         fileKey,
@@ -1509,11 +1570,17 @@ export default class HeicViewerPlugin extends Plugin {
                         hdrTransfer,
                         colorSpace
                     );
+                    wasmFullMounted = true;
                     canvas.setAttribute('data-heic-painted', 'full');
-                    this.mountDisplayCanvas(embed, placeholder, canvas);
+                    this.mountDisplayCanvas(embed, wasmThumbRef.el && wasmThumbRef.el.isConnected ? wasmThumbRef.el : placeholder, canvas);
+                    if (wasmThumbRef.el && wasmThumbRef.el.isConnected) wasmThumbRef.el.remove();
                     tiledSuccess = true;
                 } catch (err) {
-                    if (err instanceof JobCancelledError) throw err;
+                    if (err instanceof JobCancelledError) {
+                        wasmFullMounted = true;
+                        if (wasmThumbRef.el && wasmThumbRef.el.isConnected) wasmThumbRef.el.remove();
+                        throw err;
+                    }
                     // Fall back to whole-image decode if tile decoding fails on an unusual HEIC.
                 }
             }
@@ -1530,9 +1597,11 @@ export default class HeicViewerPlugin extends Plugin {
                     hdrTransfer,
                     colorSpace
                 );
+                wasmFullMounted = true;
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
                 canvas.setAttribute('data-heic-painted', 'full');
-                this.mountDisplayCanvas(embed, placeholder, canvas);
+                this.mountDisplayCanvas(embed, wasmThumbRef.el && wasmThumbRef.el.isConnected ? wasmThumbRef.el : placeholder, canvas);
+                if (wasmThumbRef.el && wasmThumbRef.el.isConnected) wasmThumbRef.el.remove();
             }
 
             // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.

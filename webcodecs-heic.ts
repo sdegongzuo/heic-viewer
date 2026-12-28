@@ -15,6 +15,18 @@ export interface HeicTileLocation {
 export type HeicColorSpace = 'srgb' | 'display-p3';
 export type HeicHdrTransfer = 'none' | 'pq' | 'hlg';
 
+export interface ParsedHeicThumbnail {
+    rawWidth: number;
+    rawHeight: number;
+    displayWidth: number;
+    displayHeight: number;
+    rotationCCW: 0 | 90 | 180 | 270;
+    mirrorAxis: null | 0 | 1;
+    hvcc: Uint8Array;
+    codec: string;
+    loc: HeicTileLocation;
+}
+
 export interface ParsedHeicWebCodecs {
     isGrid: boolean;
     cols: number;
@@ -33,6 +45,7 @@ export interface ParsedHeicWebCodecs {
     colorSpace: HeicColorSpace;
     hdrTransfer: HeicHdrTransfer;
     tiles: HeicTileLocation[];
+    thumbnail: ParsedHeicThumbnail | null;
     idatOffset: number;
     idatLength: number;
 }
@@ -179,6 +192,7 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
     const itemTypes = new Map<number, string>();
     const dimgRefs = new Map<number, number[]>();
     const auxlTargets = new Map<number, number[]>(); // fromAuxItemId -> targetItemIds
+    const thmbTargets = new Map<number, number[]>(); // fromThumbItemId -> targetItemIds
     const ilocMap = new Map<number, HeicTileLocation>();
     const properties: ItemProperty[] = []; // 1-based via properties[idx - 1]
     const itemPropIndices = new Map<number, number[]>();
@@ -238,6 +252,10 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
                     const existing = auxlTargets.get(fromId);
                     if (existing) existing.push(...toIds);
                     else auxlTargets.set(fromId, toIds);
+                } else if (ref.type === 'thmb') {
+                    const existing = thmbTargets.get(fromId);
+                    if (existing) existing.push(...toIds);
+                    else thmbTargets.set(fromId, toIds);
                 }
             }
         } else if (box.type === 'iloc') {
@@ -542,6 +560,51 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
     const displayWidth = swapDims ? rawHeight : rawWidth;
     const displayHeight = swapDims ? rawWidth : rawHeight;
 
+    // Parse optional single-tile embedded HEVC thumbnail (thmb) for instant ~20ms progressive preview.
+    let thumbnail: ParsedHeicThumbnail | null = null;
+    for (const [thumbId, targets] of thmbTargets.entries()) {
+        if (!targets.includes(primaryItemId)) continue;
+        if (itemTypes.get(thumbId) !== 'hvc1') continue;
+        const tLoc = ilocMap.get(thumbId);
+        if (!tLoc || tLoc.extents.length === 0) continue;
+        const tBase = tLoc.constructionMethod === 1 ? idatOffset : 0;
+        let tValid = true;
+        for (const ext of tLoc.extents) {
+            if (ext.length <= 0 || tBase + ext.offset < 0 || tBase + ext.offset + ext.length > bytes.length) {
+                tValid = false;
+                break;
+            }
+        }
+        if (!tValid) continue;
+        const tProps = getPropsFor(thumbId);
+        let tIspe: { width: number; height: number } | undefined;
+        let tHvcc: Uint8Array | undefined;
+        let tRot: 0 | 90 | 180 | 270 = 0;
+        let tMir: null | 0 | 1 = null;
+        for (const tp of tProps) {
+            if (tp.ispe) tIspe = tp.ispe;
+            if (tp.hvcc) tHvcc = tp.hvcc;
+            if (tp.irot !== undefined) tRot = tp.irot;
+            if (tp.imir !== undefined) tMir = tp.imir;
+        }
+        if (!tIspe || !tHvcc || tIspe.width <= 0 || tIspe.height <= 0) continue;
+        const tCodec = buildHevcCodecString(tHvcc);
+        if (!tCodec) continue;
+        const tSwap = tRot === 90 || tRot === 270;
+        thumbnail = {
+            rawWidth: tIspe.width,
+            rawHeight: tIspe.height,
+            displayWidth: tSwap ? tIspe.height : tIspe.width,
+            displayHeight: tSwap ? tIspe.width : tIspe.height,
+            rotationCCW: tRot,
+            mirrorAxis: tMir,
+            hvcc: tHvcc,
+            codec: tCodec,
+            loc: tLoc
+        };
+        break;
+    }
+
     return {
         isGrid,
         cols,
@@ -560,6 +623,7 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
         colorSpace,
         hdrTransfer,
         tiles,
+        thumbnail,
         idatOffset,
         idatLength
     };
@@ -719,7 +783,7 @@ interface PooledDecoderSlot {
 }
 
 const DECODER_IDLE_EVICT_MS = 10000;
-const MAX_INFLIGHT_PER_DECODER = 12;
+const MAX_INFLIGHT_PER_DECODER = 24;
 
 export class WebCodecsHeicDecoder {
     private supportCache = new Map<string, Promise<string | null>>();
@@ -793,6 +857,124 @@ export class WebCodecsHeicDecoder {
 
     async isConfigSupported(parsed: ParsedHeicWebCodecs): Promise<boolean> {
         return (await this.resolveSupportedCodec(parsed)) !== null;
+    }
+
+    /**
+     * Decodes the single-tile embedded thumbnail (thmb) onto a target canvas in ~15-30ms
+     * for instant progressive preview while full-resolution tiles decode in parallel.
+     */
+    async decodeThumbnailToCanvas(
+        buffer: ArrayBuffer,
+        parsed: ParsedHeicWebCodecs,
+        ctx: Canvas2DContextLike,
+        targetW: number,
+        targetH: number,
+        isCancelled: () => boolean
+    ): Promise<boolean> {
+        const thumb = parsed.thumbnail;
+        if (!thumb) return false;
+        const ctors = getWebCodecsCtors();
+        if (!ctors || isCancelled()) return false;
+
+        const candidates = [thumb.codec];
+        if (thumb.codec.includes('.H')) candidates.push(thumb.codec.replace('.H', '.L'));
+        let supportedCodec: string | null = null;
+        for (const codec of candidates) {
+            try {
+                const res = await ctors.VideoDecoder.isConfigSupported({
+                    codec,
+                    codedWidth: thumb.rawWidth,
+                    codedHeight: thumb.rawHeight,
+                    description: thumb.hvcc,
+                    hardwareAcceleration: 'prefer-hardware'
+                });
+                if (res?.supported) {
+                    supportedCodec = codec;
+                    break;
+                }
+            } catch {
+                // Try next candidate.
+            }
+        }
+        if (!supportedCodec || isCancelled()) return false;
+
+        const bytes = new Uint8Array(buffer);
+        let decoder: WebCodecsVideoDecoder | null = null;
+        let drawn = false;
+        let decodeError: Error | null = null;
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+        const { postRotW, postRotH } = applyHeifTransform(
+            ctx,
+            thumb.rotationCCW,
+            thumb.mirrorAxis,
+            targetW,
+            targetH
+        );
+
+        try {
+            decoder = new ctors.VideoDecoder({
+                output: (frame: WebCodecsVideoFrame) => {
+                    try {
+                        if (!drawn && !isCancelled()) {
+                            ctx.drawImage(
+                                frame as unknown as CanvasImageSource,
+                                0,
+                                0,
+                                thumb.rawWidth,
+                                thumb.rawHeight,
+                                0,
+                                0,
+                                postRotW,
+                                postRotH
+                            );
+                            drawn = true;
+                        }
+                    } finally {
+                        frame.close();
+                    }
+                },
+                error: (err: Error) => {
+                    decodeError = err instanceof Error ? err : new Error(String(err));
+                }
+            });
+
+            decoder.configure({
+                codec: supportedCodec,
+                codedWidth: thumb.rawWidth,
+                codedHeight: thumb.rawHeight,
+                description: thumb.hvcc,
+                hardwareAcceleration: 'prefer-hardware',
+                optimizeForLatency: true
+            });
+
+            const tileData = extractTileData(bytes, parsed.idatOffset, thumb.loc);
+            decoder.decode(new ctors.EncodedVideoChunk({
+                type: 'key',
+                timestamp: 0,
+                data: tileData
+            }));
+
+            await Promise.race([
+                decoder.flush(),
+                new Promise<never>((_, reject) => setTimeout(() => reject(new Error('thmb flush timeout')), 4000))
+            ]);
+            if (decodeError) return false;
+            return drawn;
+        } catch {
+            return false;
+        } finally {
+            ctx.restore();
+            if (decoder && decoder.state !== 'closed') {
+                try {
+                    decoder.close();
+                } catch {
+                    // Ignore.
+                }
+            }
+        }
     }
 
     private createPooledSlot(ctors: { VideoDecoder: WebCodecsVideoDecoderCtor }): PooledDecoderSlot {
