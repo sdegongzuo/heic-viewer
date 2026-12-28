@@ -790,8 +790,8 @@ export class WebCodecsHeicDecoder {
                 optimizeForLatency: true
             });
 
-            // Feed tiles with backpressure so mobile MediaCodec input queues are never flooded.
-            const MAX_INFLIGHT = 6;
+            // Feed tiles with backpressure so mobile MediaCodec input queues stay saturated without flooding.
+            const MAX_INFLIGHT = 12;
             for (let i = 0; i < parsed.tiles.length; i++) {
                 if (decodeError) throw decodeError;
                 if (isCancelled()) return false;

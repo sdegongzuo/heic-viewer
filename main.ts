@@ -758,7 +758,7 @@ export default class HeicViewerPlugin extends Plugin {
     async onload() {
         await this.loadSettings();
         this.pool = new HeicWorkerPool();
-        this.webCodecs = new WebCodecsHeicDecoder(Platform.isMobileApp ? 1 : 2);
+        this.webCodecs = new WebCodecsHeicDecoder(2);
         // On mobile with WebCodecs available, skip eager WASM warmup to save RAM & startup CPU;
         // WASM still initializes automatically on-demand if any image falls back.
         if (!Platform.isMobileApp || !this.webCodecs.isAvailable()) {
@@ -1069,12 +1069,13 @@ export default class HeicViewerPlugin extends Plugin {
             if (isCancelled()) throw new JobCancelledError();
 
             // Fast path 0: WebCodecs hardware HEVC decoder (bypasses WASM completely on supported Android/desktop devices).
+            // Draw into a detached off-DOM canvas first, then swap into the DOM in one shot so the whole image appears at once.
             if (this.webCodecs.isAvailable()) {
                 const parsed = parseHeicForWebCodecs(buffer);
                 if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
                     if (isCancelled()) throw new JobCancelledError();
                     const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
-                    const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key);
+                    const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
                     const hwCtx = hwCanvas.getContext('2d');
                     if (hwCtx) {
                         try {
@@ -1084,27 +1085,21 @@ export default class HeicViewerPlugin extends Plugin {
                                 hwCtx,
                                 targetW,
                                 targetH,
-                                isCancelled,
-                                () => {
-                                    if (placeholder.isConnected) placeholder.remove();
-                                }
+                                isCancelled
                             );
                             if (isCancelled()) {
-                                hwCanvas.remove();
                                 throw new JobCancelledError();
                             }
                             if (hwOk) {
-                                if (placeholder.isConnected) placeholder.remove();
                                 hwCanvas.setAttribute('data-heic-painted', 'full');
+                                this.mountDisplayCanvas(embed, placeholder, hwCanvas);
                                 return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
                             }
                         } catch (err) {
-                            hwCanvas.remove();
                             if (err instanceof JobCancelledError) throw err;
                             // Fall through seamlessly to SIMD128 WASM + WebGL2.
                         }
                     }
-                    hwCanvas.remove();
                 }
             }
 
@@ -1122,36 +1117,15 @@ export default class HeicViewerPlugin extends Plugin {
                 return await this.presentOutputOnCanvas(embed, placeholder, file, src, thumbOut, true, info.hasAlpha, key);
             }
 
-            // Prepare direct <canvas> for zero-copy ImageBitmap painting (skips WebP/JPEG encode+decode on first paint).
-            const canvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, info.hasAlpha, key);
+            // Prepare detached <canvas> so all rows/tiles finish before mounting (whole image appears at once).
+            const canvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, info.hasAlpha, key, false);
             const ctx = canvas.getContext('2d');
             if (!ctx) throw new Error('no 2d canvas context');
-
-            // Optional instant preview: if embedded thumbnail exists, paint it immediately as a blurry-free base layer.
-            if (info.hasThumbnail) {
-                void this.pool.decodeThumbnail(fileKey, buffer, Math.max(info.thumbW, info.thumbH), () => getPriority() - 1, isCancelled)
-                    .then(thumbOut => {
-                        if (!canvas.isConnected) {
-                            thumbOut.bitmap?.close();
-                            return;
-                        }
-                        if (canvas.getAttribute('data-heic-painted') !== 'full') {
-                            this.drawOutputToCanvas(ctx, thumbOut, targetW, targetH);
-                            if (placeholder.isConnected) placeholder.remove();
-                        } else {
-                            thumbOut.bitmap?.close();
-                        }
-                    })
-                    .catch(() => {
-                        // Ignore optional thumbnail preview failure.
-                    });
-            }
 
             // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
             let tiledSuccess = false;
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
                 try {
-                    let firstSlice = true;
                     await this.pool.decodeTiledParallel(
                         fileKey,
                         buffer,
@@ -1163,17 +1137,12 @@ export default class HeicViewerPlugin extends Plugin {
                         getPriority,
                         isCancelled,
                         slice => {
-                            if (firstSlice) {
-                                firstSlice = false;
-                                if (placeholder.isConnected) placeholder.remove();
-                            }
-                            if (canvas.isConnected) {
-                                ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
-                            }
+                            ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
                             slice.bitmap.close();
                         }
                     );
                     canvas.setAttribute('data-heic-painted', 'full');
+                    this.mountDisplayCanvas(embed, placeholder, canvas);
                     tiledSuccess = true;
                 } catch (err) {
                     if (err instanceof JobCancelledError) throw err;
@@ -1181,12 +1150,12 @@ export default class HeicViewerPlugin extends Plugin {
                 }
             }
 
-            // Fast path C: Whole-image decode -> createImageBitmap resize -> direct canvas paint.
+            // Fast path C: Whole-image decode -> createImageBitmap resize -> atomic canvas mount.
             if (!tiledSuccess) {
                 const out = await this.pool.decodeFull(fileKey, buffer, maxDimension, info.hasAlpha, getPriority, isCancelled);
-                if (placeholder.isConnected) placeholder.remove();
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
                 canvas.setAttribute('data-heic-painted', 'full');
+                this.mountDisplayCanvas(embed, placeholder, canvas);
             }
 
             // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
@@ -1313,6 +1282,16 @@ export default class HeicViewerPlugin extends Plugin {
         });
     }
 
+    private mountDisplayCanvas(embed: HTMLElement, placeholder: HTMLElement, canvas: HTMLCanvasElement) {
+        if (!embed.isConnected) return;
+        if (placeholder.isConnected) {
+            placeholder.replaceWith(canvas);
+        } else if (!canvas.isConnected) {
+            embed.appendChild(canvas);
+        }
+        setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+    }
+
     private createDisplayCanvas(
         embed: HTMLElement,
         file: TFile,
@@ -1321,9 +1300,17 @@ export default class HeicViewerPlugin extends Plugin {
         height: number,
         downscaled: boolean,
         hasAlpha: boolean,
-        cacheKey: string
+        cacheKey: string,
+        attachImmediately = true
     ): HTMLCanvasElement {
-        const canvas = embed.createEl('canvas', { cls: 'heic-own heic-image', attr: { 'aria-label': src } });
+        const canvas = attachImmediately
+            ? embed.createEl('canvas', { cls: 'heic-own heic-image', attr: { 'aria-label': src } })
+            : activeDocument.createElement('canvas');
+        if (!attachImmediately) {
+            canvas.addClass('heic-own');
+            canvas.addClass('heic-image');
+            canvas.setAttribute('aria-label', src);
+        }
         canvas.width = width;
         canvas.height = height;
         canvas.setCssStyles({
@@ -1337,7 +1324,9 @@ export default class HeicViewerPlugin extends Plugin {
 
         this.applySize(embed, canvas);
         setInvert(canvas, this.settings.invertColors);
-        setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+        if (attachImmediately) {
+            setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
+        }
 
         this.bindLightboxTrigger(canvas, async () => {
             const cached = this.cache.get(cacheKey);
