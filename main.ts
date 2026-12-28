@@ -918,6 +918,7 @@ export default class HeicViewerPlugin extends Plugin {
     private cacheOrder: string[] = [];
     private totalCacheBytes = 0;
     private pending = new Map<string, Promise<DecodedEntry>>();
+    private pendingEmbeds = new Map<string, Set<HTMLElement>>();
     private pendingFull = new Map<string, Promise<string>>();
     private readPrefetch = new Map<string, Promise<ArrayBuffer>>();
     private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 60 * 1024 * 1024 : 150 * 1024 * 1024;
@@ -1027,6 +1028,7 @@ export default class HeicViewerPlugin extends Plugin {
         this.cacheOrder = [];
         this.totalCacheBytes = 0;
         this.pending.clear();
+        this.pendingEmbeds.clear();
         this.pendingFull.clear();
         this.readPrefetch.clear();
     }
@@ -1275,19 +1277,48 @@ export default class HeicViewerPlugin extends Plugin {
         }
         const inFlight = this.pending.get(key);
         if (inFlight) {
+            let watchers = this.pendingEmbeds.get(key);
+            if (!watchers) {
+                watchers = new Set<HTMLElement>();
+                this.pendingEmbeds.set(key, watchers);
+            }
+            watchers.add(embed);
             try {
                 const entry = await inFlight;
                 if (!embed.isConnected) return;
                 placeholder.remove();
                 this.showCachedImage(embed, file, entry, src);
             } catch (err: unknown) {
+                if (err instanceof JobCancelledError) {
+                    if (embed.isConnected) {
+                        // Original starter embed was hidden/scrolled away; restart decode for this still-visible embed.
+                        void this.renderLive(item);
+                    }
+                    return;
+                }
                 this.showPlaceholderError(placeholder, src, err);
+            } finally {
+                watchers.delete(embed);
             }
             return;
         }
 
-        const getPriority = () => viewportPriorityFor(embed);
-        const isCancelled = () => isElementFarOutOfView(embed);
+        const watchers = new Set<HTMLElement>([embed]);
+        this.pendingEmbeds.set(key, watchers);
+        const getPriority = () => {
+            let best = viewportPriorityFor(embed);
+            for (const w of watchers) {
+                const p = viewportPriorityFor(w);
+                if (p < best) best = p;
+            }
+            return best;
+        };
+        const isCancelled = () => {
+            for (const w of watchers) {
+                if (!isElementFarOutOfView(w)) return false;
+            }
+            return true;
+        };
 
         const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const task = (async (): Promise<DecodedEntry> => {
@@ -1473,7 +1504,10 @@ export default class HeicViewerPlugin extends Plugin {
         })();
 
         this.pending.set(key, task);
-        task.finally(() => this.pending.delete(key));
+        task.finally(() => {
+            this.pending.delete(key);
+            this.pendingEmbeds.delete(key);
+        });
 
         try {
             await task;
@@ -1663,6 +1697,7 @@ export default class HeicViewerPlugin extends Plugin {
     }
 
     private showPlaceholderError(placeholder: HTMLElement, src: string, error: unknown) {
+        if (error instanceof JobCancelledError) return;
         placeholder.setText(`Failed to convert ${src}: ${error instanceof Error ? error.message : String(error)}`);
         placeholder.addClass('heic-error');
         stylePlaceholder(placeholder, true);

@@ -934,8 +934,10 @@ export class WebCodecsHeicDecoder {
         // - When a single large photo is decoding alone, allow up to 2 parallel decoders (leaving spare slots
         //   immediately available if a second photo arrives mid-decode).
         this.activeDecodes++;
-        const desiredShards = (this.activeDecodes === 1 && this.waiters.length === 0 && parsed.tiles.length >= 64)
-            ? Math.min(2, Math.max(1, this.maxPoolSize - 1))
+        // Give each large photo up to 2 parallel decoders out of the 4-slot pool so 2 photos on screen
+        // both get 2x parallelism simultaneously without leaving the 4th slot idle.
+        const desiredShards = (this.waiters.length === 0 && parsed.tiles.length >= 64)
+            ? Math.min(2, Math.max(1, Math.floor(this.maxPoolSize / 2)))
             : 1;
         const slots = await this.acquireSlots(ctors, desiredShards, configKey, parsed.hvcc, isCancelled);
         if (slots.length === 0) {
