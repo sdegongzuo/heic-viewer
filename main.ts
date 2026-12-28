@@ -280,19 +280,18 @@ class HeicWorkerPool {
     }
 
     warmup() {
-        scheduleIdle(() => {
-            void this.ensureWasmModule().then(() => {
-                if (this.slots.length === 0) {
-                    try {
-                        this.createSlot();
-                    } catch {
-                        // Ignore warmup failure; normal decode path will surface errors if needed.
-                    }
+        // Start WASM compilation and first worker immediately on plugin load (do not defer to idle).
+        void this.ensureWasmModule().then(() => {
+            if (this.slots.length === 0) {
+                try {
+                    this.createSlot();
+                } catch {
+                    // Ignore warmup failure; normal decode path will surface errors if needed.
                 }
-            }).catch(() => {
-                // Ignore warmup failure.
-            });
-        }, 500);
+            }
+        }).catch(() => {
+            // Ignore warmup failure.
+        });
     }
 
     inspect(buffer: ArrayBuffer, getPriority: () => number): Promise<InspectResult> {
@@ -733,9 +732,11 @@ export default class HeicViewerPlugin extends Plugin {
             attributeFilter: ['src']
         });
 
-        // 4. Workspace events + low-frequency safety net for third-party views (e.g., Thino/Dataview).
+        // 4. Workspace & vault ready events + low-frequency safety net for third-party views (e.g., Thino/Knomo/Dataview).
         this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
+        this.app.workspace.onLayoutReady(() => this.scheduleScan(activeDocument));
         this.registerInterval(window.setInterval(() => this.scanRoot(activeDocument), 1000));
 
         // Initial scan for already-open notes.
@@ -811,6 +812,12 @@ export default class HeicViewerPlugin extends Plugin {
             if (visual && visual.instanceOf(HTMLElement)) this.applySize(el, visual);
 
             el.childNodes.forEach(child => {
+                if (child.nodeType === Node.TEXT_NODE) {
+                    if (child.textContent && child.textContent.trim().length > 0) {
+                        child.textContent = '';
+                    }
+                    return;
+                }
                 if (!child.instanceOf(HTMLElement)) return;
                 if (child.hasClass('heic-own')) return;
                 if (child.getCssPropertyValue('display') === 'none') return;
