@@ -86,10 +86,125 @@ interface OffscreenCanvas2DContext {
 interface OffscreenCanvasLike {
     width: number;
     height: number;
-    getContext(contextId: '2d'): OffscreenCanvas2DContext | null;
+    getContext(contextId: '2d', options?: Record<string, unknown>): OffscreenCanvas2DContext | null;
     getContext(contextId: 'webgl2', options?: Record<string, unknown>): WebGL2RenderingContext | null;
     convertToBlob?(options?: { type?: string; quality?: number }): Promise<Blob>;
     transferToImageBitmap?(): ImageBitmap;
+}
+
+function getOffscreen2D(canvas: OffscreenCanvasLike, colorSpace?: 'srgb' | 'display-p3'): OffscreenCanvas2DContext | null {
+    if (colorSpace === 'display-p3') {
+        try {
+            const p3 = canvas.getContext('2d', { colorSpace: 'display-p3' });
+            if (p3) return p3;
+        } catch {
+            // Fall back to default sRGB context.
+        }
+    }
+    return canvas.getContext('2d');
+}
+
+/* ---- Lightweight LUT-based HDR (PQ / HLG) -> SDR tone mapping ------------ */
+
+let pqEotfLut: Float32Array | null = null;
+let hlgEotfLut: Float32Array | null = null;
+let linearToSrgbLut: Uint8Array | null = null;
+
+function ensureHdrLuts() {
+    if (pqEotfLut && hlgEotfLut && linearToSrgbLut) return;
+
+    // SMPTE ST 2084 PQ EOTF -> linear luminance normalized to SDR diffuse white (203 nits = 1.0).
+    pqEotfLut = new Float32Array(256);
+    const m1 = 2610 / 16384;
+    const m2 = (2523 / 4096) * 128;
+    const c1 = 3424 / 4096;
+    const c2 = (2413 / 4096) * 32;
+    const c3 = (2392 / 4096) * 32;
+    for (let i = 0; i < 256; i++) {
+        const v = i / 255;
+        const vp = Math.pow(v, 1 / m2);
+        const num = Math.max(0, vp - c1);
+        const den = c2 - c3 * vp;
+        const lin = den > 1e-7 ? Math.pow(num / den, 1 / m1) : 1;
+        pqEotfLut[i] = (lin * 10000) / 203;
+    }
+
+    // ARIB STD-B67 HLG inverse OETF -> linear scene light [0..1].
+    hlgEotfLut = new Float32Array(256);
+    const a = 0.17883277;
+    const b = 1 - 4 * a;
+    const c = 0.5 - a * Math.log(4 * a);
+    for (let i = 0; i < 256; i++) {
+        const e = i / 255;
+        hlgEotfLut[i] = e <= 0.5
+            ? (e * e) / 3
+            : (Math.exp((e - c) / a) + b) / 12;
+    }
+
+    // Linear [0..1] -> 8-bit sRGB OETF LUT (4096 entries).
+    linearToSrgbLut = new Uint8Array(4096);
+    for (let i = 0; i < 4096; i++) {
+        const x = i / 4095;
+        const s = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
+        linearToSrgbLut[i] = Math.max(0, Math.min(255, Math.round(s * 255)));
+    }
+}
+
+function applyHdrToneMapInPlace(rgba: Uint8ClampedArray, transfer: 'none' | 'pq' | 'hlg' | undefined) {
+    if (!transfer || transfer === 'none') return;
+    ensureHdrLuts();
+    const srgb = linearToSrgbLut!;
+    const len = rgba.length;
+
+    if (transfer === 'pq') {
+        const eotf = pqEotfLut!;
+        // Extended Reinhard with 800-nit soft peak (4.0x 203-nit SDR white), preserving hue via luminance scaling.
+        const invPeakSq = 1 / (4.0 * 4.0);
+        for (let i = 0; i < len; i += 4) {
+            const lr = eotf[rgba[i]];
+            const lg = eotf[rgba[i + 1]];
+            const lb = eotf[rgba[i + 2]];
+            const y = 0.2627 * lr + 0.6780 * lg + 0.0593 * lb;
+            if (y <= 1e-6) {
+                rgba[i] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+                continue;
+            }
+            const mappedY = (y * (1 + y * invPeakSq)) / (1 + y);
+            const scale = mappedY / y;
+            const r = lr * scale;
+            const g = lg * scale;
+            const b = lb * scale;
+            rgba[i] = srgb[r >= 1 ? 4095 : (r * 4095 + 0.5) | 0];
+            rgba[i + 1] = srgb[g >= 1 ? 4095 : (g * 4095 + 0.5) | 0];
+            rgba[i + 2] = srgb[b >= 1 ? 4095 : (b * 4095 + 0.5) | 0];
+        }
+        return;
+    }
+
+    // HLG -> SDR: apply HLG OOTF (gamma 1.2) + gentle highlight rolloff.
+    const eotf = hlgEotfLut!;
+    for (let i = 0; i < len; i += 4) {
+        const lr = eotf[rgba[i]];
+        const lg = eotf[rgba[i + 1]];
+        const lb = eotf[rgba[i + 2]];
+        const y = 0.2627 * lr + 0.6780 * lg + 0.0593 * lb;
+        if (y <= 1e-6) {
+            rgba[i] = 0;
+            rgba[i + 1] = 0;
+            rgba[i + 2] = 0;
+            continue;
+        }
+        const yDisp = Math.pow(y, 0.2); // multiplies linear RGB by Y^0.2 -> total Y^1.2 OOTF
+        const scale = yDisp / (1 + 0.15 * y * yDisp);
+        const r = lr * scale;
+        const g = lg * scale;
+        const b = lb * scale;
+        rgba[i] = srgb[r >= 1 ? 4095 : (r * 4095 + 0.5) | 0];
+        rgba[i + 1] = srgb[g >= 1 ? 4095 : (g * 4095 + 0.5) | 0];
+        rgba[i + 2] = srgb[b >= 1 ? 4095 : (b * 4095 + 0.5) | 0];
+    }
 }
 
 interface OffscreenCanvasCtor {
@@ -121,6 +236,8 @@ type WorkerRequest =
         buffer?: ArrayBuffer;
         hasAlpha: boolean;
         lumaBits: number;
+        hdrTransfer?: 'none' | 'pq' | 'hlg';
+        colorSpace?: 'srgb' | 'display-p3';
         rowStart: number;
         rowEnd: number;
         numCols: number;
@@ -133,7 +250,16 @@ type WorkerRequest =
         dstY: number;
         sliceH: number;
       }
-    | { type: 'decodeFull'; id: number; fileKey: string; buffer?: ArrayBuffer; maxDimension: number; hasAlphaHint?: boolean }
+    | {
+        type: 'decodeFull';
+        id: number;
+        fileKey: string;
+        buffer?: ArrayBuffer;
+        maxDimension: number;
+        hasAlphaHint?: boolean;
+        hdrTransfer?: 'none' | 'pq' | 'hlg';
+        colorSpace?: 'srgb' | 'display-p3';
+      }
     | { type: 'encodeBitmap'; id: number; bitmap: ImageBitmap; hasAlpha: boolean };
 
 const HEIF_COLORSPACE_YCBCR = 0;
@@ -909,8 +1035,8 @@ async function handleDecodeTileSlice(
     const file = getOrOpenFile(m, req.fileKey, req.buffer);
     const hPtr = file.hPtr;
 
-    // Fast path: 8-bit opaque tiled images use WASM YCbCr 4:2:0 + WebGL2 GPU YUV->RGB + resize.
-    if (!req.hasAlpha && req.lumaBits === 8) {
+    // Fast path: 8-bit opaque non-HDR tiled images use WASM YCbCr 4:2:0 + WebGL2 GPU YUV->RGB + resize.
+    if (!req.hasAlpha && req.lumaBits === 8 && (!req.hdrTransfer || req.hdrTransfer === 'none')) {
         const renderer = getYuvRenderer();
         if (renderer) {
             try {
@@ -935,14 +1061,14 @@ async function handleDecodeTileSlice(
     const scaleY = targetH / imgH;
 
     const sliceCanvas = new OffscreenCtor(targetW, sliceH);
-    const sliceCtx = sliceCanvas.getContext('2d');
+    const sliceCtx = getOffscreen2D(sliceCanvas, req.colorSpace);
     if (!sliceCtx) throw new Error('no 2d context for slice canvas');
     sliceCtx.imageSmoothingEnabled = true;
     sliceCtx.imageSmoothingQuality = 'medium';
 
     if (!reusableTileCanvas || reusableTileCanvas.width !== tileW || reusableTileCanvas.height !== tileH) {
         reusableTileCanvas = new OffscreenCtor(tileW, tileH);
-        reusableTileCtx = reusableTileCanvas.getContext('2d');
+        reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
     }
     if (!reusableTileCtx) throw new Error('no 2d context for tile canvas');
 
@@ -978,9 +1104,10 @@ async function handleDecodeTileSlice(
 
             try {
                 const { rgba, width: tw, height: th } = readPlaneRgba(m, imgPtr, true);
+                applyHdrToneMapInPlace(rgba, req.hdrTransfer);
                 if (reusableTileCanvas.width !== tw || reusableTileCanvas.height !== th) {
                     reusableTileCanvas = new OffscreenCtor(tw, th);
-                    reusableTileCtx = reusableTileCanvas.getContext('2d');
+                    reusableTileCtx = getOffscreen2D(reusableTileCanvas, req.colorSpace);
                     if (!reusableTileCtx) throw new Error('no 2d context for resized tile canvas');
                 }
                 reusableTileCtx.putImageData(new ImageData(rgba, tw, th), 0, 0);
@@ -1027,6 +1154,7 @@ async function handleDecodeFull(
         if (!imgPtr) throw new Error('decoded image is null');
 
         const { rgba, width, height } = readPlaneRgba(m, imgPtr, false);
+        applyHdrToneMapInPlace(rgba, req.hdrTransfer);
         const out = await rgbaToOutput(rgba, width, height, req.maxDimension, hasAlpha);
         if (out.kind === 'bitmap') {
             (self as unknown as Worker).postMessage(

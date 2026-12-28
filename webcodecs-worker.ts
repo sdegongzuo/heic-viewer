@@ -104,7 +104,19 @@ ctxSelf.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         );
 
         const canvas = new OffscreenCanvas(targetW, targetH);
-        const ctx = canvas.getContext('2d') as unknown as Canvas2DContextLike | null;
+        let ctx: Canvas2DContextLike | null = null;
+        if (parsed.colorSpace === 'display-p3') {
+            try {
+                ctx = (canvas as unknown as {
+                    getContext(id: '2d', opts?: { colorSpace?: string }): Canvas2DContextLike | null;
+                }).getContext('2d', { colorSpace: 'display-p3' });
+            } catch {
+                ctx = null;
+            }
+        }
+        if (!ctx) {
+            ctx = canvas.getContext('2d') as unknown as Canvas2DContextLike | null;
+        }
         if (!ctx) {
             ctxSelf.postMessage({ id, ok: false, workerUnsupported: true });
             return;
@@ -132,7 +144,7 @@ ctxSelf.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
         const bitmap = canvas.transferToImageBitmap();
         ctxSelf.postMessage(
-            { id, ok: true, bitmap, width: targetW, height: targetH, downscaled },
+            { id, ok: true, bitmap, width: targetW, height: targetH, downscaled, colorSpace: parsed.colorSpace },
             [bitmap]
         );
     } catch (err) {

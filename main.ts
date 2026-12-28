@@ -1,5 +1,10 @@
 import { App, Platform, Plugin, PluginSettingTab, Setting, TFile, setIcon } from 'obsidian';
-import { WebCodecsHeicDecoder, parseHeicForWebCodecs } from './webcodecs-heic';
+import {
+    HeicColorSpace,
+    HeicHdrTransfer,
+    WebCodecsHeicDecoder,
+    parseHeicForWebCodecs
+} from './webcodecs-heic';
 
 declare const __HEIC_WORKER_CODE__: string;
 declare const __HEIC_WEBCODECS_WORKER_CODE__: string;
@@ -110,6 +115,28 @@ function base64ToUint8Array(b64: string): Uint8Array {
         bytes[i] = bin.charCodeAt(i);
     }
     return bytes;
+}
+
+function get2DContext(
+    canvas: HTMLCanvasElement,
+    colorSpace?: HeicColorSpace
+): CanvasRenderingContext2D | null {
+    if (colorSpace === 'display-p3') {
+        try {
+            const p3 = (canvas as unknown as {
+                getContext(id: '2d', opts?: { colorSpace?: string }): CanvasRenderingContext2D | null;
+            }).getContext('2d', { colorSpace: 'display-p3' });
+            if (p3) return p3;
+        } catch {
+            // Fall back to default sRGB 2D context.
+        }
+    }
+    return canvas.getContext('2d');
+}
+
+function estimateCachedEntryBytes(blobSize: number, width: number, height: number): number {
+    // Compressed Blob bytes pinned in memory + modest decoded backing-store weight.
+    return Math.max(1, blobSize + Math.round(width * height * 0.5));
 }
 
 function computeTargetSize(srcW: number, srcH: number, maxDimension: number): { targetW: number; targetH: number; downscaled: boolean } {
@@ -268,7 +295,9 @@ interface DecodedEntry {
     height: number;
     downscaled: boolean;
     hasAlpha: boolean;
+    inlineBytes: number;
     fullUrl?: string;
+    fullBytes?: number;
 }
 
 class HeicWorkerPool {
@@ -357,10 +386,12 @@ class HeicWorkerPool {
         maxDimension: number,
         hasAlphaHint: boolean | undefined,
         getPriority: () => number,
-        isCancelled?: () => boolean
+        isCancelled?: () => boolean,
+        hdrTransfer: HeicHdrTransfer = 'none',
+        colorSpace: HeicColorSpace = 'srgb'
     ): Promise<DecodedOutput> {
         return this.enqueue(
-            { type: 'decodeFull', fileKey, maxDimension, hasAlphaHint },
+            { type: 'decodeFull', fileKey, maxDimension, hasAlphaHint, hdrTransfer, colorSpace },
             { fileKey, sourceBuffer: buffer },
             getPriority,
             isCancelled
@@ -391,7 +422,9 @@ class HeicWorkerPool {
         targetH: number,
         getPriority: () => number,
         isCancelled: () => boolean,
-        onSlice: (slice: TileSliceResult) => void
+        onSlice: (slice: TileSliceResult) => void,
+        hdrTransfer: HeicHdrTransfer = 'none',
+        colorSpace: HeicColorSpace = 'srgb'
     ): Promise<void> {
         const { numCols, numRows, tileW, tileH, imgW, imgH } = tiling;
         const scaleY = targetH / imgH;
@@ -419,6 +452,8 @@ class HeicWorkerPool {
                     fileKey,
                     hasAlpha,
                     lumaBits,
+                    hdrTransfer,
+                    colorSpace,
                     rowStart,
                     rowEnd,
                     numCols,
@@ -735,10 +770,11 @@ interface WebCodecsWorkerSuccess {
     width: number;
     height: number;
     downscaled: boolean;
+    colorSpace: HeicColorSpace;
 }
 
 type WebCodecsWorkerMsg =
-    | { id: number; ok: true; bitmap: ImageBitmap; width: number; height: number; downscaled: boolean }
+    | { id: number; ok: true; bitmap: ImageBitmap; width: number; height: number; downscaled: boolean; colorSpace?: HeicColorSpace }
     | { id: number; ok: false; workerUnsupported?: boolean; unsupported?: boolean; cancelled?: boolean; error?: string };
 
 class WebCodecsWorkerClient {
@@ -778,7 +814,8 @@ class WebCodecsWorkerClient {
                         bitmap: msg.bitmap,
                         width: msg.width,
                         height: msg.height,
-                        downscaled: msg.downscaled
+                        downscaled: msg.downscaled,
+                        colorSpace: msg.colorSpace ?? 'srgb'
                     });
                     return;
                 }
@@ -879,10 +916,12 @@ export default class HeicViewerPlugin extends Plugin {
     private webCodecsWorker!: WebCodecsWorkerClient;
     private cache = new Map<string, DecodedEntry>();
     private cacheOrder: string[] = [];
+    private totalCacheBytes = 0;
     private pending = new Map<string, Promise<DecodedEntry>>();
     private pendingFull = new Map<string, Promise<string>>();
     private readPrefetch = new Map<string, Promise<ArrayBuffer>>();
-    private readonly CACHE_LIMIT = 40;
+    private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 60 * 1024 * 1024 : 150 * 1024 * 1024;
+    private readonly MIN_CACHE_ENTRIES = 4;
 
     private intersectionObserver: IntersectionObserver | null = null;
     private observedMap = new WeakMap<Element, ObservedEmbed>();
@@ -946,12 +985,22 @@ export default class HeicViewerPlugin extends Plugin {
             attributeFilter: ['src']
         });
 
-        // 4. Workspace & vault ready events + low-frequency safety net for third-party views (e.g., Thino/Knomo/Dataview).
+        // 4. Event-driven vault/workspace/visibility triggers (no idle polling interval).
         this.registerEvent(this.app.workspace.on('layout-change', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
+        this.registerEvent(this.app.vault.on('create', f => {
+            const lower = f.path.toLowerCase();
+            if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
+                this.scheduleScan(activeDocument);
+            }
+        }));
+        this.registerDomEvent(activeDocument, 'visibilitychange', () => {
+            if (activeDocument.visibilityState === 'visible') {
+                this.scheduleScan(activeDocument);
+            }
+        });
         this.app.workspace.onLayoutReady(() => this.scheduleScan(activeDocument));
-        this.registerInterval(window.setInterval(() => this.scanRoot(activeDocument), 1000));
 
         // Initial scan for already-open notes.
         this.scheduleScan(activeDocument);
@@ -976,6 +1025,7 @@ export default class HeicViewerPlugin extends Plugin {
         });
         this.cache.clear();
         this.cacheOrder = [];
+        this.totalCacheBytes = 0;
         this.pending.clear();
         this.pendingFull.clear();
         this.readPrefetch.clear();
@@ -1253,6 +1303,9 @@ export default class HeicViewerPlugin extends Plugin {
                 && await this.webCodecs.isConfigSupported(parsed);
             if (isCancelled()) throw new JobCancelledError();
 
+            const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
+            const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
+
             // Fast path 0a: WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
             // Keeps all tile drawImage calls off the main UI thread and returns a single ImageBitmap.
             if (webCodecsSupported && this.webCodecsWorker.isSupported()) {
@@ -1273,7 +1326,7 @@ export default class HeicViewerPlugin extends Plugin {
                         key,
                         false
                     );
-                    const hwCtx = hwCanvas.getContext('2d');
+                    const hwCtx = get2DContext(hwCanvas, hwRes.colorSpace);
                     if (hwCtx) {
                         hwCtx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
@@ -1289,7 +1342,7 @@ export default class HeicViewerPlugin extends Plugin {
             if (webCodecsSupported && parsed && !this.webCodecsWorker.isSupported()) {
                 const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
                 const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
-                const hwCtx = hwCanvas.getContext('2d');
+                const hwCtx = get2DContext(hwCanvas, colorSpace);
                 if (hwCtx) {
                     try {
                         const hwOk = await this.webCodecs.decodeToCanvas(
@@ -1360,7 +1413,7 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Prepare detached <canvas> so all rows/tiles finish before mounting (whole image appears at once).
             const canvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, info.hasAlpha, key, false);
-            const ctx = canvas.getContext('2d');
+            const ctx = get2DContext(canvas, colorSpace);
             if (!ctx) throw new Error('no 2d canvas context');
 
             // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
@@ -1380,7 +1433,9 @@ export default class HeicViewerPlugin extends Plugin {
                         slice => {
                             ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
                             slice.bitmap.close();
-                        }
+                        },
+                        hdrTransfer,
+                        colorSpace
                     );
                     canvas.setAttribute('data-heic-painted', 'full');
                     this.mountDisplayCanvas(embed, placeholder, canvas);
@@ -1393,7 +1448,16 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Fast path C: Whole-image decode -> createImageBitmap resize -> atomic canvas mount.
             if (!tiledSuccess) {
-                const out = await this.pool.decodeFull(fileKey, buffer, maxDimension, info.hasAlpha, getPriority, isCancelled);
+                const out = await this.pool.decodeFull(
+                    fileKey,
+                    buffer,
+                    maxDimension,
+                    info.hasAlpha,
+                    getPriority,
+                    isCancelled,
+                    hdrTransfer,
+                    colorSpace
+                );
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
                 canvas.setAttribute('data-heic-painted', 'full');
                 this.mountDisplayCanvas(embed, placeholder, canvas);
@@ -1467,7 +1531,8 @@ export default class HeicViewerPlugin extends Plugin {
                 width: out.width,
                 height: out.height,
                 downscaled,
-                hasAlpha
+                hasAlpha,
+                inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height)
             };
             this.remember(cacheKey, entry);
             if (placeholder.isConnected) placeholder.remove();
@@ -1513,7 +1578,8 @@ export default class HeicViewerPlugin extends Plugin {
                             width,
                             height,
                             downscaled,
-                            hasAlpha
+                            hasAlpha,
+                            inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
                         };
                         this.remember(cacheKey, entry);
                         resolve(entry);
@@ -1582,7 +1648,8 @@ export default class HeicViewerPlugin extends Plugin {
                 width,
                 height,
                 downscaled,
-                hasAlpha
+                hasAlpha,
+                inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
             };
             this.remember(cacheKey, entry);
             this.openLightboxForEntry(file, entry);
@@ -1611,6 +1678,8 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Parse container once in pure JS (<1ms) to gate WebCodecs and skip serial WASM inspect.
             const parsed = parseHeicForWebCodecs(buffer);
+            const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
+            const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
             const webCodecsSupported = parsed !== null
                 && this.webCodecs.isAvailable()
                 && await this.webCodecs.isConfigSupported(parsed);
@@ -1622,13 +1691,13 @@ export default class HeicViewerPlugin extends Plugin {
                     const canvas = activeDocument.createElement('canvas');
                     canvas.width = hwRes.width;
                     canvas.height = hwRes.height;
-                    const ctx = canvas.getContext('2d');
+                    const ctx = get2DContext(canvas, hwRes.colorSpace);
                     if (ctx) {
                         ctx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
                         const blob = await this.encodeCanvasOffMainThread(canvas, false);
                         const fullUrl = URL.createObjectURL(blob);
-                        entry.fullUrl = fullUrl;
+                        this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, hwRes.width, hwRes.height));
                         return fullUrl;
                     }
                     hwRes.bitmap.close();
@@ -1639,7 +1708,7 @@ export default class HeicViewerPlugin extends Plugin {
                 const canvas = activeDocument.createElement('canvas');
                 canvas.width = targetW;
                 canvas.height = targetH;
-                const ctx = canvas.getContext('2d');
+                const ctx = get2DContext(canvas, colorSpace);
                 if (ctx) {
                     try {
                         const hwOk = await this.webCodecs.decodeToCanvas(
@@ -1653,7 +1722,7 @@ export default class HeicViewerPlugin extends Plugin {
                         if (hwOk) {
                             const blob = await this.encodeCanvasOffMainThread(canvas, false);
                             const fullUrl = URL.createObjectURL(blob);
-                            entry.fullUrl = fullUrl;
+                            this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
                             return fullUrl;
                         }
                     } catch {
@@ -1691,7 +1760,7 @@ export default class HeicViewerPlugin extends Plugin {
                 const canvas = activeDocument.createElement('canvas');
                 canvas.width = targetW;
                 canvas.height = targetH;
-                const ctx = canvas.getContext('2d');
+                const ctx = get2DContext(canvas, colorSpace);
                 if (!ctx) throw new Error('no 2d canvas context');
 
                 await this.pool.decodeTiledParallel(
@@ -1707,18 +1776,29 @@ export default class HeicViewerPlugin extends Plugin {
                     slice => {
                         ctx.drawImage(slice.bitmap, 0, slice.dstY, targetW, slice.sliceH);
                         slice.bitmap.close();
-                    }
+                    },
+                    hdrTransfer,
+                    colorSpace
                 );
                 blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
             } else {
-                const out = await this.pool.decodeFull(fileKey, buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, info.hasAlpha, () => -1000);
+                const out = await this.pool.decodeFull(
+                    fileKey,
+                    buffer,
+                    LIGHTBOX_ZOOM_MAX_DIMENSION,
+                    info.hasAlpha,
+                    () => -1000,
+                    undefined,
+                    hdrTransfer,
+                    colorSpace
+                );
                 if (out.kind === 'blob' && out.blob) {
                     blob = out.blob;
                 } else {
                     const canvas = activeDocument.createElement('canvas');
                     canvas.width = out.width;
                     canvas.height = out.height;
-                    const ctx = canvas.getContext('2d');
+                    const ctx = get2DContext(canvas, colorSpace);
                     if (!ctx) throw new Error('no 2d canvas context');
                     this.drawOutputToCanvas(ctx, out, out.width, out.height);
                     blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
@@ -1726,7 +1806,7 @@ export default class HeicViewerPlugin extends Plugin {
             }
 
             const fullUrl = URL.createObjectURL(blob);
-            entry.fullUrl = fullUrl;
+            this.attachFullUrl(entry, fullUrl, estimateCachedEntryBytes(blob.size, targetW, targetH));
             return fullUrl;
         })();
 
@@ -1735,25 +1815,58 @@ export default class HeicViewerPlugin extends Plugin {
         return task;
     }
 
+    private attachFullUrl(entry: DecodedEntry, fullUrl: string, fullBytes: number) {
+        if (entry.fullUrl) {
+            URL.revokeObjectURL(entry.fullUrl);
+            this.totalCacheBytes = Math.max(0, this.totalCacheBytes - (entry.fullBytes ?? 0));
+        }
+        entry.fullUrl = fullUrl;
+        entry.fullBytes = fullBytes;
+        this.totalCacheBytes += fullBytes;
+        this.evictCacheIfNeeded();
+    }
+
     private remember(key: string, entry: DecodedEntry) {
         const existing = this.cache.get(key);
         if (existing && existing !== entry) {
             URL.revokeObjectURL(existing.url);
             if (existing.fullUrl) URL.revokeObjectURL(existing.fullUrl);
+            this.totalCacheBytes = Math.max(0, this.totalCacheBytes - existing.inlineBytes - (existing.fullBytes ?? 0));
+        }
+        if (existing !== entry) {
+            this.totalCacheBytes += entry.inlineBytes + (entry.fullBytes ?? 0);
         }
         this.cache.set(key, entry);
         this.cacheOrder = this.cacheOrder.filter(k => k !== key);
         this.cacheOrder.push(key);
-        if (this.cacheOrder.length > this.CACHE_LIMIT) {
-            const oldest = this.cacheOrder.shift();
-            if (oldest) {
-                const oldEntry = this.cache.get(oldest);
-                if (oldEntry) {
-                    URL.revokeObjectURL(oldEntry.url);
-                    if (oldEntry.fullUrl) URL.revokeObjectURL(oldEntry.fullUrl);
+        this.evictCacheIfNeeded();
+    }
+
+    private evictCacheIfNeeded() {
+        // Pass 1: drop heavy 4K fullUrl blobs from oldest entries first while keeping inline previews cached.
+        if (this.totalCacheBytes > this.MAX_CACHE_BYTES) {
+            for (const k of this.cacheOrder) {
+                if (this.totalCacheBytes <= this.MAX_CACHE_BYTES) break;
+                const entry = this.cache.get(k);
+                if (entry?.fullUrl) {
+                    URL.revokeObjectURL(entry.fullUrl);
+                    entry.fullUrl = undefined;
+                    this.totalCacheBytes = Math.max(0, this.totalCacheBytes - (entry.fullBytes ?? 0));
+                    entry.fullBytes = 0;
                 }
-                this.cache.delete(oldest);
             }
+        }
+        // Pass 2: evict oldest entries completely until under memory budget (keep at least MIN_CACHE_ENTRIES).
+        while (this.totalCacheBytes > this.MAX_CACHE_BYTES && this.cacheOrder.length > this.MIN_CACHE_ENTRIES) {
+            const oldest = this.cacheOrder.shift();
+            if (!oldest) break;
+            const oldEntry = this.cache.get(oldest);
+            if (oldEntry) {
+                URL.revokeObjectURL(oldEntry.url);
+                if (oldEntry.fullUrl) URL.revokeObjectURL(oldEntry.fullUrl);
+                this.totalCacheBytes = Math.max(0, this.totalCacheBytes - oldEntry.inlineBytes - (oldEntry.fullBytes ?? 0));
+            }
+            this.cache.delete(oldest);
         }
     }
 

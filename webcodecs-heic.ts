@@ -12,6 +12,9 @@ export interface HeicTileLocation {
     constructionMethod: number; // 0 = file offset, 1 = idat offset
 }
 
+export type HeicColorSpace = 'srgb' | 'display-p3';
+export type HeicHdrTransfer = 'none' | 'pq' | 'hlg';
+
 export interface ParsedHeicWebCodecs {
     isGrid: boolean;
     cols: number;
@@ -27,6 +30,8 @@ export interface ParsedHeicWebCodecs {
     hvcc: Uint8Array;
     codec: string;
     lumaBits: number;
+    colorSpace: HeicColorSpace;
+    hdrTransfer: HeicHdrTransfer;
     tiles: HeicTileLocation[];
     idatOffset: number;
     idatLength: number;
@@ -143,6 +148,19 @@ interface ItemProperty {
     imir?: 0 | 1;
     auxType?: string;
     hasClap?: boolean;
+    colorSpace?: HeicColorSpace;
+    hdrTransfer?: HeicHdrTransfer;
+}
+
+function iccBytesLookLikeP3(bytes: Uint8Array, start: number, end: number): boolean {
+    // Fast ASCII scan in ICC profile header/desc tag for "P3" (e.g. "Display P3", "DCI-P3", "D65P3").
+    const limit = Math.min(end, start + 4096);
+    for (let i = start; i + 1 < limit; i++) {
+        if (bytes[i] === 0x50 && bytes[i + 1] === 0x33) { // 'P', '3'
+            return true;
+        }
+    }
+    return false;
 }
 
 export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs | null {
@@ -295,6 +313,24 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
                             prop.imir = (bytes[pb.dataStart] & 0x01) as 0 | 1;
                         } else if (pb.type === 'clap') {
                             prop.hasClap = true;
+                        } else if (pb.type === 'colr' && pb.dataStart + 4 <= pb.end) {
+                            const colrType = readFourCC(bytes, pb.dataStart);
+                            if (colrType === 'nclx' && pb.dataStart + 11 <= pb.end) {
+                                const primaries = view.getUint16(pb.dataStart + 4, false);
+                                const transfer = view.getUint16(pb.dataStart + 6, false);
+                                if (primaries === 12 || primaries === 9) {
+                                    prop.colorSpace = 'display-p3';
+                                }
+                                if (transfer === 16) {
+                                    prop.hdrTransfer = 'pq';
+                                } else if (transfer === 18) {
+                                    prop.hdrTransfer = 'hlg';
+                                }
+                            } else if (colrType === 'rICC' || colrType === 'prof') {
+                                if (iccBytesLookLikeP3(bytes, pb.dataStart + 4, pb.end)) {
+                                    prop.colorSpace = 'display-p3';
+                                }
+                            }
                         } else if (pb.type === 'auxC' && pb.dataStart + 4 < pb.end) {
                             let sEnd = pb.dataStart + 4;
                             while (sEnd < pb.end && bytes[sEnd] !== 0) sEnd++;
@@ -367,12 +403,16 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
     let mirrorAxis: null | 0 | 1 = null;
     let primaryIspe: { width: number; height: number } | undefined;
     let primaryHvcc: Uint8Array | undefined;
+    let colorSpace: HeicColorSpace = 'srgb';
+    let hdrTransfer: HeicHdrTransfer = 'none';
 
     for (const p of primaryProps) {
         if (p.ispe) primaryIspe = p.ispe;
         if (p.hvcc) primaryHvcc = p.hvcc;
         if (p.irot !== undefined) rotationCCW = p.irot;
         if (p.imir !== undefined) mirrorAxis = p.imir;
+        if (p.colorSpace) colorSpace = p.colorSpace;
+        if (p.hdrTransfer) hdrTransfer = p.hdrTransfer;
     }
 
     const primaryType = itemTypes.get(primaryItemId);
@@ -455,6 +495,10 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
                 firstHvcc = tHvcc;
                 firstW = tIspe.width;
                 firstH = tIspe.height;
+                for (const tp of tProps) {
+                    if (colorSpace === 'srgb' && tp.colorSpace) colorSpace = tp.colorSpace;
+                    if (hdrTransfer === 'none' && tp.hdrTransfer) hdrTransfer = tp.hdrTransfer;
+                }
             } else {
                 if (tIspe.width !== firstW || tIspe.height !== firstH) return null;
                 if (tHvcc.length !== firstHvcc!.length) return null;
@@ -501,6 +545,8 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
         hvcc,
         codec,
         lumaBits,
+        colorSpace,
+        hdrTransfer,
         tiles,
         idatOffset,
         idatLength
