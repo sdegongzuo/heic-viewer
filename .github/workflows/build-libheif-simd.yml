@@ -37,45 +37,18 @@ jobs:
             bash -euo pipefail -c '
               apt-get update -qq && apt-get install -y -qq autoconf automake libtool pkg-config cmake ninja-build git >/dev/null
 
-              export PREFIX=/opt/wasm-prefix
-              export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-              export CFLAGS="-O3 -msimd128"
-              export CXXFLAGS="-O3 -msimd128"
-              export LDFLAGS="-O3 -msimd128"
+              export EMCC_CFLAGS="-O3 -msimd128"
 
-              mkdir -p /src "$PREFIX"
+              mkdir -p /src
               cd /src
 
-              # 1. Build libde265 with WASM SIMD128 auto-vectorization
-              git clone --depth 1 --branch "$LIBDE265_TAG" https://github.com/strukturag/libde265.git
-              cd libde265
-              emcmake cmake -B build -G Ninja \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-                -DCMAKE_C_FLAGS="$CFLAGS" \
-                -DCMAKE_CXX_FLAGS="$CXXFLAGS" \
-                -DBUILD_SHARED_LIBS=OFF \
-                -DENABLE_SDL=OFF \
-                -DDISABLE_SSE=ON \
-                -DENABLE_DECODER=ON \
-                -DENABLE_ENCODER=OFF
-              cmake --build build --parallel
-              cmake --install build
-
-              # 2. Build libheif Emscripten WASM bundle with -O3 -msimd128
-              cd /src
+              # Build libde265 + libheif via official build-emscripten.sh with EMCC_CFLAGS="-O3 -msimd128"
+              # (EMCC_CFLAGS is automatically appended to every emcc/em++ compile and link invocation).
               git clone --depth 1 --branch "$LIBHEIF_TAG" https://github.com/strukturag/libheif.git
               cd libheif
 
-              # Inject -msimd128 into build-emscripten.sh compiler & linker flags
-              if [ -f build-emscripten.sh ]; then
-                sed -i "s/-O3/-O3 -msimd128/g" build-emscripten.sh
-              fi
-
               mkdir -p buildjs
               cd buildjs
-              export EMCC_CFLAGS="-O3 -msimd128"
-              export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
               USE_WASM=1 ../build-emscripten.sh ..
 
               # Locate generated libheif.js and libheif.wasm
