@@ -11,6 +11,27 @@
     box-shadow: none !important;
 }
 
+dialog.heic-lightbox,
+.heic-lightbox {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100vw !important;
+    height: 100dvh !important;
+    max-width: none !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    z-index: 2147483647 !important;
+}
+
 dialog.heic-lightbox::backdrop {
-    background: transparent;
+    background: var(--background-primary) !important;
+}
+
+/* Hide Obsidian's mobile top bar, floating search pill, and '+' FAB while lightbox is open
+   without resetting scroll position (visibility: hidden preserves layout). */
+body.heic-lightbox-open > :not(.heic-lightbox) {
+    visibility: hidden !important;
+    pointer-events: none !important;
 }

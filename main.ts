@@ -1,4 +1,5 @@
 import { App, Platform, Plugin, PluginSettingTab, Setting, TFile, setIcon } from 'obsidian';
+import { WebCodecsHeicDecoder, parseHeicForWebCodecs } from './webcodecs-heic';
 
 declare const __HEIC_WORKER_CODE__: string;
 declare const __HEIC_WASM_BASE64__: string;
@@ -289,6 +290,10 @@ class HeicWorkerPool {
         } else {
             this.maxWorkers = Math.max(2, Math.min(cores - 1, 6));
         }
+    }
+
+    hasActiveWorkers(): boolean {
+        return this.slots.length > 0;
     }
 
     warmup() {
@@ -735,6 +740,7 @@ export default class HeicViewerPlugin extends Plugin {
     settings!: HeicViewerSettings;
 
     private pool!: HeicWorkerPool;
+    private webCodecs!: WebCodecsHeicDecoder;
     private cache = new Map<string, DecodedEntry>();
     private cacheOrder: string[] = [];
     private pending = new Map<string, Promise<DecodedEntry>>();
@@ -752,7 +758,12 @@ export default class HeicViewerPlugin extends Plugin {
     async onload() {
         await this.loadSettings();
         this.pool = new HeicWorkerPool();
-        this.pool.warmup();
+        this.webCodecs = new WebCodecsHeicDecoder(Platform.isMobileApp ? 1 : 2);
+        // On mobile with WebCodecs available, skip eager WASM warmup to save RAM & startup CPU;
+        // WASM still initializes automatically on-demand if any image falls back.
+        if (!Platform.isMobileApp || !this.webCodecs.isAvailable()) {
+            this.pool.warmup();
+        }
         this.addSettingTab(new HeicSettingTab(this.app, this));
 
         // 1. Single shared IntersectionObserver with generous prefetch margin.
@@ -817,6 +828,9 @@ export default class HeicViewerPlugin extends Plugin {
         this.pendingScanRoots.clear();
 
         this.pool?.dispose();
+        activeDocument.body.removeClass('heic-lightbox-open');
+        activeDocument.querySelectorAll('.heic-lightbox').forEach(el => el.remove());
+        activeDocument.getElementById('heic-lightbox-runtime-style')?.remove();
         this.cache.forEach(entry => {
             URL.revokeObjectURL(entry.url);
             if (entry.fullUrl) URL.revokeObjectURL(entry.fullUrl);
@@ -1054,6 +1068,46 @@ export default class HeicViewerPlugin extends Plugin {
             const buffer = await this.readBinaryPrefetched(file);
             if (isCancelled()) throw new JobCancelledError();
 
+            // Fast path 0: WebCodecs hardware HEVC decoder (bypasses WASM completely on supported Android/desktop devices).
+            if (this.webCodecs.isAvailable()) {
+                const parsed = parseHeicForWebCodecs(buffer);
+                if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
+                    if (isCancelled()) throw new JobCancelledError();
+                    const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
+                    const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key);
+                    const hwCtx = hwCanvas.getContext('2d');
+                    if (hwCtx) {
+                        try {
+                            const hwOk = await this.webCodecs.decodeToCanvas(
+                                buffer,
+                                parsed,
+                                hwCtx,
+                                targetW,
+                                targetH,
+                                isCancelled,
+                                () => {
+                                    if (placeholder.isConnected) placeholder.remove();
+                                }
+                            );
+                            if (isCancelled()) {
+                                hwCanvas.remove();
+                                throw new JobCancelledError();
+                            }
+                            if (hwOk) {
+                                if (placeholder.isConnected) placeholder.remove();
+                                hwCanvas.setAttribute('data-heic-painted', 'full');
+                                return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
+                            }
+                        } catch (err) {
+                            hwCanvas.remove();
+                            if (err instanceof JobCancelledError) throw err;
+                            // Fall through seamlessly to SIMD128 WASM + WebGL2.
+                        }
+                    }
+                    hwCanvas.remove();
+                }
+            }
+
             const info = await this.pool.inspect(fileKey, buffer, getPriority);
             if (isCancelled()) throw new JobCancelledError();
 
@@ -1221,7 +1275,7 @@ export default class HeicViewerPlugin extends Plugin {
     }
 
     private async encodeCanvasOffMainThread(canvas: HTMLCanvasElement, hasAlpha: boolean): Promise<Blob> {
-        if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
+        if (this.pool.hasActiveWorkers() && typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
             try {
                 const bmp = await createImageBitmap(canvas);
                 return await this.pool.encodeBitmap(bmp, hasAlpha);
@@ -1324,6 +1378,39 @@ export default class HeicViewerPlugin extends Plugin {
         const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const task = (async () => {
             const buffer = await this.readBinaryPrefetched(file);
+
+            // Try WebCodecs hardware decoder first for 4K lightbox zoom-in.
+            if (this.webCodecs.isAvailable()) {
+                const parsed = parseHeicForWebCodecs(buffer);
+                if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
+                    const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
+                    const canvas = activeDocument.createElement('canvas');
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+                    const ctx = canvas.getContext('2d');
+                    if (ctx) {
+                        try {
+                            const hwOk = await this.webCodecs.decodeToCanvas(
+                                buffer,
+                                parsed,
+                                ctx,
+                                targetW,
+                                targetH,
+                                () => false
+                            );
+                            if (hwOk) {
+                                const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                                const fullUrl = URL.createObjectURL(blob);
+                                entry.fullUrl = fullUrl;
+                                return fullUrl;
+                            }
+                        } catch {
+                            // Fall through to WASM.
+                        }
+                    }
+                }
+            }
+
             const info = await this.pool.inspect(fileKey, buffer, () => -1000);
             const { targetW, targetH } = computeTargetSize(info.width, info.height, LIGHTBOX_ZOOM_MAX_DIMENSION);
 
@@ -1613,6 +1700,17 @@ class HeicLightbox {
     }
 
     open() {
+        // Ensure critical mobile lightbox CSS is always present even if styles.css was cached/missing.
+        if (!activeDocument.getElementById('heic-lightbox-runtime-style')) {
+            const styleEl = activeDocument.createElement('style');
+            styleEl.id = 'heic-lightbox-runtime-style';
+            styleEl.textContent =
+                'dialog.heic-lightbox,.heic-lightbox{position:fixed!important;inset:0!important;width:100vw!important;height:100dvh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:none!important;z-index:2147483647!important;}' +
+                'dialog.heic-lightbox::backdrop{background:var(--background-primary)!important;}' +
+                'body.heic-lightbox-open>:not(.heic-lightbox){visibility:hidden!important;pointer-events:none!important;}';
+            activeDocument.head.appendChild(styleEl);
+        }
+        activeDocument.body.addClass('heic-lightbox-open');
         activeDocument.body.appendChild(this.root);
         activeDocument.addEventListener('keydown', this.onKeyDown);
         const dialog = this.root as unknown as { showModal?: () => void };
@@ -1636,6 +1734,7 @@ class HeicLightbox {
         if (this.closed) return;
         this.closed = true;
         activeDocument.removeEventListener('keydown', this.onKeyDown);
+        activeDocument.body.removeClass('heic-lightbox-open');
         if (this.usingModal) {
             this.root.removeEventListener('cancel', this.onDialogCancel);
             const dialog = this.root as unknown as { close?: () => void };
@@ -1665,11 +1764,11 @@ class HeicLightbox {
 
     private buildControls() {
         const bar = this.root.createEl('div', { cls: 'heic-lightbox-controls' });
-        const isMobile = activeDocument.body.classList.contains('is-mobile');
+        const isMobile = Platform.isMobile || activeDocument.body.classList.contains('is-mobile');
         bar.setCssStyles({
             position: 'absolute',
             top: isMobile
-                ? 'calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 12px)'
+                ? 'calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 36px) + 12px)'
                 : 'calc(env(safe-area-inset-top, 0px) + 12px)',
             right: '12px',
             display: 'flex',

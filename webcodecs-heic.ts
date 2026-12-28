@@ -1,0 +1,834 @@
+// Lightweight ISOBMFF (HEIF/HEIC) container parser + WebCodecs VideoDecoder hardware path.
+// - Parses pitm, iinf/infe, iref (dimg/auxl), iloc (file + idat), iprp/ipco/ipma (hvcC, ispe, irot, imir, auxC).
+// - Feeds single-image or grid tiles directly into WebCodecs VideoDecoder (prefer-hardware).
+// - Draws VideoFrames straight onto the target <canvas> with rotation/mirror transforms and immediately closes frames.
+// - Limits concurrent hardware decoder instances to avoid exhausting mobile MediaCodec slots.
+// - Any unsupported feature (alpha, non-HEVC, missing WebCodecs, decoder error) returns null / false
+//   so the caller seamlessly falls back to the SIMD128 WASM + WebGL2 pipeline.
+
+export interface HeicTileLocation {
+    itemId: number;
+    extents: Array<{ offset: number; length: number }>;
+    constructionMethod: number; // 0 = file offset, 1 = idat offset
+}
+
+export interface ParsedHeicWebCodecs {
+    isGrid: boolean;
+    cols: number;
+    rows: number;
+    rawWidth: number;      // Pre-transform image width
+    rawHeight: number;     // Pre-transform image height
+    displayWidth: number;  // Post-transform display width
+    displayHeight: number; // Post-transform display height
+    tileWidth: number;
+    tileHeight: number;
+    rotationCCW: 0 | 90 | 180 | 270; // HEIF irot is counter-clockwise
+    mirrorAxis: null | 0 | 1;        // HEIF imir: 0 = top-bottom (horizontal mirror axis), 1 = left-right (vertical mirror axis)
+    hvcc: Uint8Array;
+    codec: string;
+    tiles: HeicTileLocation[];
+    idatOffset: number;
+    idatLength: number;
+}
+
+interface BoxHeader {
+    type: string;
+    start: number;
+    dataStart: number;
+    end: number;
+}
+
+function readFourCC(bytes: Uint8Array, offset: number): string {
+    return String.fromCharCode(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+    );
+}
+
+function readUIntBE(view: DataView, offset: number, size: number): number {
+    if (size === 0) return 0;
+    if (size === 1) return view.getUint8(offset);
+    if (size === 2) return view.getUint16(offset, false);
+    if (size === 4) return view.getUint32(offset, false);
+    if (size === 8) {
+        const hi = view.getUint32(offset, false);
+        const lo = view.getUint32(offset + 4, false);
+        return hi * 4294967296 + lo;
+    }
+    let val = 0;
+    for (let i = 0; i < size; i++) {
+        val = val * 256 + view.getUint8(offset + i);
+    }
+    return val;
+}
+
+function iterateBoxes(bytes: Uint8Array, view: DataView, start: number, end: number): BoxHeader[] {
+    const boxes: BoxHeader[] = [];
+    let pos = start;
+    while (pos + 8 <= end) {
+        let size = view.getUint32(pos, false);
+        const type = readFourCC(bytes, pos + 4);
+        let headerSize = 8;
+        if (size === 1) {
+            if (pos + 16 > end) break;
+            size = readUIntBE(view, pos + 8, 8);
+            headerSize = 16;
+        } else if (size === 0) {
+            size = end - pos;
+        }
+        if (size < headerSize || pos + size > end) break;
+        boxes.push({
+            type,
+            start: pos,
+            dataStart: pos + headerSize,
+            end: pos + size
+        });
+        pos += size;
+    }
+    return boxes;
+}
+
+function reverseBits32(val: number): number {
+    let out = 0;
+    for (let i = 0; i < 32; i++) {
+        out = (out << 1) | ((val >>> i) & 1);
+    }
+    return out >>> 0;
+}
+
+/**
+ * Builds an RFC 6381 / MP4RA HEVC codec string from a raw hvcC box payload
+ * (e.g. "hvc1.1.6.L93.B0" or 10-bit "hvc1.2.4.L120.B0").
+ */
+export function buildHevcCodecString(hvcc: Uint8Array): string | null {
+    if (hvcc.length < 23) return null;
+    const generalByte = hvcc[1];
+    const profileSpace = (generalByte >> 6) & 0x03;
+    const tierFlag = (generalByte >> 5) & 0x01;
+    const profileIdc = generalByte & 0x1f;
+
+    const spacePrefix = profileSpace === 1 ? 'A' : profileSpace === 2 ? 'B' : profileSpace === 3 ? 'C' : '';
+    const compatRaw =
+        ((hvcc[2] << 24) | (hvcc[3] << 16) | (hvcc[4] << 8) | hvcc[5]) >>> 0;
+    const compatReversed = reverseBits32(compatRaw);
+    const compatHex = compatReversed.toString(16).toUpperCase();
+
+    const tierChar = tierFlag ? 'H' : 'L';
+    const levelIdc = hvcc[12];
+
+    const constraints: number[] = [];
+    for (let i = 6; i < 12; i++) {
+        constraints.push(hvcc[i]);
+    }
+    // Trim trailing zero constraint bytes (keep at least 1 byte if all zero? RFC 6381 allows omitting all-zero,
+    // keeping ".B0" / ".90" etc. when non-zero, or omitting if all 0).
+    while (constraints.length > 0 && constraints[constraints.length - 1] === 0) {
+        constraints.pop();
+    }
+    const constraintStr = constraints.length > 0
+        ? '.' + constraints.map(b => b.toString(16).toUpperCase()).join('.')
+        : '';
+
+    return `hvc1.${spacePrefix}${profileIdc}.${compatHex}.${tierChar}${levelIdc}${constraintStr}`;
+}
+
+interface ItemProperty {
+    type: string;
+    ispe?: { width: number; height: number };
+    hvcc?: Uint8Array;
+    irot?: 0 | 90 | 180 | 270;
+    imir?: 0 | 1;
+    auxType?: string;
+    hasClap?: boolean;
+}
+
+export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs | null {
+    const bytes = new Uint8Array(buffer);
+    const view = new DataView(buffer);
+    if (bytes.length < 32) return null;
+
+    const topBoxes = iterateBoxes(bytes, view, 0, bytes.length);
+    const metaBox = topBoxes.find(b => b.type === 'meta');
+    if (!metaBox || metaBox.dataStart + 4 > metaBox.end) return null;
+
+    // meta is a FullBox: skip 4-byte version + flags.
+    const metaChildren = iterateBoxes(bytes, view, metaBox.dataStart + 4, metaBox.end);
+
+    let primaryItemId = -1;
+    const itemTypes = new Map<number, string>();
+    const dimgRefs = new Map<number, number[]>();
+    const auxlTargets = new Map<number, number[]>(); // fromAuxItemId -> targetItemIds
+    const ilocMap = new Map<number, HeicTileLocation>();
+    const properties: ItemProperty[] = []; // 1-based via properties[idx - 1]
+    const itemPropIndices = new Map<number, number[]>();
+    let idatOffset = 0;
+    let idatLength = 0;
+
+    for (const box of metaChildren) {
+        if (box.type === 'pitm') {
+            if (box.dataStart + 6 > box.end) continue;
+            const version = bytes[box.dataStart];
+            primaryItemId = version === 0
+                ? view.getUint16(box.dataStart + 4, false)
+                : view.getUint32(box.dataStart + 4, false);
+        } else if (box.type === 'idat') {
+            idatOffset = box.dataStart;
+            idatLength = box.end - box.dataStart;
+        } else if (box.type === 'iinf') {
+            if (box.dataStart + 6 > box.end) continue;
+            const version = bytes[box.dataStart];
+            const entryStart = box.dataStart + (version === 0 ? 6 : 8);
+            const infeBoxes = iterateBoxes(bytes, view, entryStart, box.end);
+            for (const infe of infeBoxes) {
+                if (infe.type !== 'infe' || infe.dataStart + 12 > infe.end) continue;
+                const infeVer = bytes[infe.dataStart];
+                if (infeVer === 2) {
+                    const itemId = view.getUint16(infe.dataStart + 4, false);
+                    const itemType = readFourCC(bytes, infe.dataStart + 8);
+                    itemTypes.set(itemId, itemType);
+                } else if (infeVer === 3) {
+                    const itemId = view.getUint32(infe.dataStart + 4, false);
+                    const itemType = readFourCC(bytes, infe.dataStart + 10);
+                    itemTypes.set(itemId, itemType);
+                }
+            }
+        } else if (box.type === 'iref') {
+            if (box.dataStart + 4 > box.end) continue;
+            const version = bytes[box.dataStart];
+            const idSize = version === 0 ? 2 : 4;
+            const refBoxes = iterateBoxes(bytes, view, box.dataStart + 4, box.end);
+            for (const ref of refBoxes) {
+                let p = ref.dataStart;
+                if (p + idSize + 2 > ref.end) continue;
+                const fromId = readUIntBE(view, p, idSize);
+                p += idSize;
+                const refCount = view.getUint16(p, false);
+                p += 2;
+                const toIds: number[] = [];
+                for (let i = 0; i < refCount && p + idSize <= ref.end; i++) {
+                    toIds.push(readUIntBE(view, p, idSize));
+                    p += idSize;
+                }
+                if (ref.type === 'dimg') {
+                    const existing = dimgRefs.get(fromId);
+                    if (existing) existing.push(...toIds);
+                    else dimgRefs.set(fromId, toIds);
+                } else if (ref.type === 'auxl') {
+                    const existing = auxlTargets.get(fromId);
+                    if (existing) existing.push(...toIds);
+                    else auxlTargets.set(fromId, toIds);
+                }
+            }
+        } else if (box.type === 'iloc') {
+            if (box.dataStart + 8 > box.end) continue;
+            const version = bytes[box.dataStart];
+            let p = box.dataStart + 4;
+            const sizeByte0 = bytes[p++];
+            const sizeByte1 = bytes[p++];
+            const offsetSize = (sizeByte0 >> 4) & 0x0f;
+            const lengthSize = sizeByte0 & 0x0f;
+            const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
+            const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
+
+            const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+            p += version < 2 ? 2 : 4;
+
+            for (let i = 0; i < itemCount && p < box.end; i++) {
+                const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+                p += version < 2 ? 2 : 4;
+
+                let constructionMethod = 0;
+                if (version === 1 || version === 2) {
+                    const cmWord = view.getUint16(p, false);
+                    constructionMethod = cmWord & 0x0f;
+                    p += 2;
+                }
+
+                // data_reference_index (2 bytes)
+                const dataRefIdx = view.getUint16(p, false);
+                p += 2;
+
+                const baseOffset = readUIntBE(view, p, baseOffsetSize);
+                p += baseOffsetSize;
+
+                const extentCount = view.getUint16(p, false);
+                p += 2;
+
+                const extents: Array<{ offset: number; length: number }> = [];
+                for (let e = 0; e < extentCount; e++) {
+                    if ((version === 1 || version === 2) && indexSize > 0) {
+                        p += indexSize;
+                    }
+                    const extOffset = readUIntBE(view, p, offsetSize);
+                    p += offsetSize;
+                    const extLength = readUIntBE(view, p, lengthSize);
+                    p += lengthSize;
+                    extents.push({ offset: baseOffset + extOffset, length: extLength });
+                }
+
+                // Only support local file / idat references (dataRefIdx === 0)
+                if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
+                    ilocMap.set(itemId, { itemId, extents, constructionMethod });
+                }
+            }
+        } else if (box.type === 'iprp') {
+            const iprpChildren = iterateBoxes(bytes, view, box.dataStart, box.end);
+            for (const sub of iprpChildren) {
+                if (sub.type === 'ipco') {
+                    const propBoxes = iterateBoxes(bytes, view, sub.dataStart, sub.end);
+                    for (const pb of propBoxes) {
+                        const prop: ItemProperty = { type: pb.type };
+                        if (pb.type === 'ispe' && pb.dataStart + 12 <= pb.end) {
+                            prop.ispe = {
+                                width: view.getUint32(pb.dataStart + 4, false),
+                                height: view.getUint32(pb.dataStart + 8, false)
+                            };
+                        } else if (pb.type === 'hvcC' && pb.end > pb.dataStart) {
+                            prop.hvcc = bytes.slice(pb.dataStart, pb.end);
+                        } else if (pb.type === 'irot' && pb.dataStart + 1 <= pb.end) {
+                            const angle = ((bytes[pb.dataStart] & 0x03) * 90) as 0 | 90 | 180 | 270;
+                            prop.irot = angle;
+                        } else if (pb.type === 'imir' && pb.dataStart + 1 <= pb.end) {
+                            prop.imir = (bytes[pb.dataStart] & 0x01) as 0 | 1;
+                        } else if (pb.type === 'clap') {
+                            prop.hasClap = true;
+                        } else if (pb.type === 'auxC' && pb.dataStart + 4 < pb.end) {
+                            let sEnd = pb.dataStart + 4;
+                            while (sEnd < pb.end && bytes[sEnd] !== 0) sEnd++;
+                            prop.auxType = String.fromCharCode(...bytes.subarray(pb.dataStart + 4, sEnd));
+                        }
+                        properties.push(prop);
+                    }
+                } else if (sub.type === 'ipma') {
+                    if (sub.dataStart + 8 > sub.end) continue;
+                    const version = bytes[sub.dataStart];
+                    const flags = (bytes[sub.dataStart + 1] << 16) | (bytes[sub.dataStart + 2] << 8) | bytes[sub.dataStart + 3];
+                    const largePropIdx = (flags & 1) !== 0;
+                    let p = sub.dataStart + 4;
+                    const entryCount = view.getUint32(p, false);
+                    p += 4;
+                    for (let i = 0; i < entryCount && p < sub.end; i++) {
+                        const itemId = version < 1 ? view.getUint16(p, false) : view.getUint32(p, false);
+                        p += version < 1 ? 2 : 4;
+                        const assocCount = bytes[p++];
+                        let arr = itemPropIndices.get(itemId);
+                        if (!arr) {
+                            arr = [];
+                            itemPropIndices.set(itemId, arr);
+                        }
+                        for (let a = 0; a < assocCount && p < sub.end; a++) {
+                            if (largePropIdx) {
+                                const w = view.getUint16(p, false);
+                                p += 2;
+                                arr.push(w & 0x7fff);
+                            } else {
+                                const b = bytes[p++];
+                                arr.push(b & 0x7f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (primaryItemId < 0) return null;
+
+    // Check for alpha auxiliary channel referencing primaryItemId -> fall back to WASM for alpha compositing.
+    for (const [auxId, targets] of auxlTargets.entries()) {
+        if (!targets.includes(primaryItemId)) continue;
+        const propIdxs = itemPropIndices.get(auxId) || [];
+        for (const idx of propIdxs) {
+            const prop = properties[idx - 1];
+            if (prop?.auxType && prop.auxType.toLowerCase().includes('alpha')) {
+                return null;
+            }
+        }
+    }
+
+    const getPropsFor = (itemId: number): ItemProperty[] => {
+        const idxs = itemPropIndices.get(itemId) || [];
+        const out: ItemProperty[] = [];
+        for (const idx of idxs) {
+            const p = properties[idx - 1];
+            if (p) out.push(p);
+        }
+        return out;
+    };
+
+    const primaryProps = getPropsFor(primaryItemId);
+    // If primary image has a clean aperture (clap) crop, fall back to WASM to preserve exact crop geometry.
+    if (primaryProps.some(p => p.hasClap)) return null;
+
+    let rotationCCW: 0 | 90 | 180 | 270 = 0;
+    let mirrorAxis: null | 0 | 1 = null;
+    let primaryIspe: { width: number; height: number } | undefined;
+    let primaryHvcc: Uint8Array | undefined;
+
+    for (const p of primaryProps) {
+        if (p.ispe) primaryIspe = p.ispe;
+        if (p.hvcc) primaryHvcc = p.hvcc;
+        if (p.irot !== undefined) rotationCCW = p.irot;
+        if (p.imir !== undefined) mirrorAxis = p.imir;
+    }
+
+    const primaryType = itemTypes.get(primaryItemId);
+
+    const readItemPayload = (loc: HeicTileLocation): Uint8Array | null => {
+        let total = 0;
+        for (const ext of loc.extents) total += ext.length;
+        if (total <= 0) return null;
+        if (loc.extents.length === 1) {
+            const base = loc.constructionMethod === 1 ? idatOffset : 0;
+            const start = base + loc.extents[0].offset;
+            const end = start + loc.extents[0].length;
+            if (start < 0 || end > bytes.length) return null;
+            return bytes.subarray(start, end);
+        }
+        const out = new Uint8Array(total);
+        let dst = 0;
+        const base = loc.constructionMethod === 1 ? idatOffset : 0;
+        for (const ext of loc.extents) {
+            const start = base + ext.offset;
+            const end = start + ext.length;
+            if (start < 0 || end > bytes.length) return null;
+            out.set(bytes.subarray(start, end), dst);
+            dst += ext.length;
+        }
+        return out;
+    };
+
+    let isGrid = false;
+    let cols = 1;
+    let rows = 1;
+    let rawWidth = primaryIspe?.width ?? 0;
+    let rawHeight = primaryIspe?.height ?? 0;
+    let tileWidth = rawWidth;
+    let tileHeight = rawHeight;
+    let hvcc: Uint8Array | undefined = primaryHvcc;
+    const tiles: HeicTileLocation[] = [];
+
+    if (primaryType === 'grid') {
+        isGrid = true;
+        const gridLoc = ilocMap.get(primaryItemId);
+        if (!gridLoc) return null;
+        const gridBytes = readItemPayload(gridLoc);
+        if (!gridBytes || gridBytes.length < 8) return null;
+        const gridVer = gridBytes[0];
+        if (gridVer !== 0) return null;
+        const gridFlags = gridBytes[1];
+        rows = gridBytes[2] + 1;
+        cols = gridBytes[3] + 1;
+        const gView = new DataView(gridBytes.buffer, gridBytes.byteOffset, gridBytes.byteLength);
+        if ((gridFlags & 1) === 0) {
+            rawWidth = gView.getUint16(4, false);
+            rawHeight = gView.getUint16(6, false);
+        } else {
+            if (gridBytes.length < 12) return null;
+            rawWidth = gView.getUint32(4, false);
+            rawHeight = gView.getUint32(8, false);
+        }
+
+        const tileIds = dimgRefs.get(primaryItemId);
+        if (!tileIds || tileIds.length !== rows * cols) return null;
+
+        // Verify all tiles are hvc1 and share the same hvcC & dimensions.
+        let firstHvcc: Uint8Array | undefined;
+        let firstW = 0;
+        let firstH = 0;
+
+        for (let i = 0; i < tileIds.length; i++) {
+            const tid = tileIds[i];
+            if (itemTypes.get(tid) !== 'hvc1') return null;
+            const loc = ilocMap.get(tid);
+            if (!loc || loc.extents.length === 0) return null;
+
+            const tProps = getPropsFor(tid);
+            const tHvcc = tProps.find(p => p.hvcc)?.hvcc;
+            const tIspe = tProps.find(p => p.ispe)?.ispe;
+            if (!tHvcc || !tIspe) return null;
+
+            if (i === 0) {
+                firstHvcc = tHvcc;
+                firstW = tIspe.width;
+                firstH = tIspe.height;
+            } else {
+                if (tIspe.width !== firstW || tIspe.height !== firstH) return null;
+                if (tHvcc.length !== firstHvcc!.length) return null;
+            }
+            tiles.push(loc);
+        }
+
+        if (!firstHvcc || firstW <= 0 || firstH <= 0) return null;
+        hvcc = firstHvcc;
+        tileWidth = firstW;
+        tileHeight = firstH;
+    } else if (primaryType === 'hvc1') {
+        const loc = ilocMap.get(primaryItemId);
+        if (!loc || loc.extents.length === 0 || !hvcc || rawWidth <= 0 || rawHeight <= 0) return null;
+        tiles.push(loc);
+    } else {
+        return null;
+    }
+
+    if (!hvcc || rawWidth <= 0 || rawHeight <= 0 || tileWidth <= 0 || tileHeight <= 0) return null;
+
+    const codec = buildHevcCodecString(hvcc);
+    if (!codec) return null;
+
+    const swapDims = rotationCCW === 90 || rotationCCW === 270;
+    const displayWidth = swapDims ? rawHeight : rawWidth;
+    const displayHeight = swapDims ? rawWidth : rawHeight;
+
+    return {
+        isGrid,
+        cols,
+        rows,
+        rawWidth,
+        rawHeight,
+        displayWidth,
+        displayHeight,
+        tileWidth,
+        tileHeight,
+        rotationCCW,
+        mirrorAxis,
+        hvcc,
+        codec,
+        tiles,
+        idatOffset,
+        idatLength
+    };
+}
+
+/* ========================================================================== *
+ *  WebCodecs Hardware Decoder (with MediaCodec concurrency limit)            *
+ * ========================================================================== */
+
+interface WebCodecsVideoFrame {
+    timestamp: number;
+    codedWidth: number;
+    codedHeight: number;
+    displayWidth: number;
+    displayHeight: number;
+    close(): void;
+}
+
+interface WebCodecsVideoDecoder {
+    readonly state: string;
+    readonly decodeQueueSize: number;
+    ondequeue: (() => void) | null;
+    configure(config: Record<string, unknown>): void;
+    decode(chunk: unknown): void;
+    flush(): Promise<void>;
+    close(): void;
+}
+
+interface WebCodecsVideoDecoderCtor {
+    new (init: {
+        output: (frame: WebCodecsVideoFrame) => void;
+        error: (err: Error) => void;
+    }): WebCodecsVideoDecoder;
+    isConfigSupported(config: Record<string, unknown>): Promise<{ supported?: boolean }>;
+}
+
+interface WebCodecsEncodedVideoChunkCtor {
+    new (init: {
+        type: 'key' | 'delta';
+        timestamp: number;
+        data: BufferSource;
+    }): unknown;
+}
+
+function getWebCodecsCtors(): {
+    VideoDecoder: WebCodecsVideoDecoderCtor;
+    EncodedVideoChunk: WebCodecsEncodedVideoChunkCtor;
+} | null {
+    const g = globalThis as unknown as {
+        VideoDecoder?: WebCodecsVideoDecoderCtor;
+        EncodedVideoChunk?: WebCodecsEncodedVideoChunkCtor;
+    };
+    if (typeof g.VideoDecoder === 'function' && typeof g.EncodedVideoChunk === 'function') {
+        return { VideoDecoder: g.VideoDecoder, EncodedVideoChunk: g.EncodedVideoChunk };
+    }
+    return null;
+}
+
+function extractTileData(bytes: Uint8Array, idatOffset: number, loc: HeicTileLocation): Uint8Array {
+    const base = loc.constructionMethod === 1 ? idatOffset : 0;
+    if (loc.extents.length === 1) {
+        const start = base + loc.extents[0].offset;
+        return bytes.subarray(start, start + loc.extents[0].length);
+    }
+    let total = 0;
+    for (const ext of loc.extents) total += ext.length;
+    const out = new Uint8Array(total);
+    let dst = 0;
+    for (const ext of loc.extents) {
+        const start = base + ext.offset;
+        out.set(bytes.subarray(start, start + ext.length), dst);
+        dst += ext.length;
+    }
+    return out;
+}
+
+/**
+ * Applies HEIF irot (counter-clockwise) + imir transform to a 2D canvas context
+ * so drawing in pre-transform [0..rawW, 0..rawH] coordinates lands in the final
+ * [0..targetW, 0..targetH] display canvas without an intermediate canvas.
+ *
+ * Per ISO/IEC 23008-12: irot is applied before imir when both are present.
+ */
+function applyHeifTransform(
+    ctx: CanvasRenderingContext2D,
+    rotationCCW: 0 | 90 | 180 | 270,
+    mirrorAxis: null | 0 | 1,
+    rawW: number,
+    rawH: number,
+    targetW: number,
+    targetH: number
+) {
+    // Move origin to center of destination canvas, apply mirror (post-rotation) & CCW rotation,
+    // then scale from pre-transform rawW x rawH into display dimensions.
+    ctx.translate(targetW / 2, targetH / 2);
+
+    if (mirrorAxis === 0) {
+        // Horizontal axis -> top-to-bottom flip
+        ctx.scale(1, -1);
+    } else if (mirrorAxis === 1) {
+        // Vertical axis -> left-to-right flip
+        ctx.scale(-1, 1);
+    }
+
+    if (rotationCCW !== 0) {
+        // Canvas rotate() is clockwise; HEIF irot is counter-clockwise.
+        ctx.rotate((-rotationCCW * Math.PI) / 180);
+    }
+
+    const swap = rotationCCW === 90 || rotationCCW === 270;
+    const postRotW = swap ? targetH : targetW;
+    const postRotH = swap ? targetW : targetH;
+    ctx.scale(postRotW / rawW, postRotH / rawH);
+    ctx.translate(-rawW / 2, -rawH / 2);
+}
+
+export class WebCodecsHeicDecoder {
+    private supportCache = new Map<string, Promise<string | null>>();
+    private activeCount = 0;
+    private waiters: Array<() => void> = [];
+    private readonly maxConcurrent: number;
+
+    constructor(maxConcurrent = 1) {
+        this.maxConcurrent = Math.max(1, maxConcurrent);
+    }
+
+    isAvailable(): boolean {
+        return getWebCodecsCtors() !== null;
+    }
+
+    private resolveSupportedCodec(parsed: ParsedHeicWebCodecs): Promise<string | null> {
+        const ctors = getWebCodecsCtors();
+        if (!ctors) return Promise.resolve(null);
+
+        const cacheKey = `${parsed.codec}:${parsed.tileWidth}x${parsed.tileHeight}`;
+        let cached = this.supportCache.get(cacheKey);
+        if (!cached) {
+            cached = (async () => {
+                const candidates = [parsed.codec];
+                // Some mobile MediaCodec profiles reject High Tier (.H) in isConfigSupported
+                // even when Main Tier (.L) decodes 512x512 tiles identically with the same hvcC.
+                if (parsed.codec.includes('.H')) {
+                    candidates.push(parsed.codec.replace('.H', '.L'));
+                }
+                for (const codec of candidates) {
+                    try {
+                        const res = await ctors.VideoDecoder.isConfigSupported({
+                            codec,
+                            codedWidth: parsed.tileWidth,
+                            codedHeight: parsed.tileHeight,
+                            description: parsed.hvcc,
+                            hardwareAcceleration: 'prefer-hardware'
+                        });
+                        if (res?.supported) return codec;
+                    } catch {
+                        // Try next candidate.
+                    }
+                }
+                return null;
+            })();
+            this.supportCache.set(cacheKey, cached);
+        }
+        return cached;
+    }
+
+    async isConfigSupported(parsed: ParsedHeicWebCodecs): Promise<boolean> {
+        return (await this.resolveSupportedCodec(parsed)) !== null;
+    }
+
+    private acquire(): Promise<void> {
+        if (this.activeCount < this.maxConcurrent) {
+            this.activeCount++;
+            return Promise.resolve();
+        }
+        return new Promise(resolve => {
+            this.waiters.push(() => {
+                this.activeCount++;
+                resolve();
+            });
+        });
+    }
+
+    private release() {
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        const next = this.waiters.shift();
+        if (next) next();
+    }
+
+    /**
+     * Hardware-decodes a parsed HEIC directly onto the target canvas.
+     * Returns true on full success; throws on decoder failure
+     * (caller should fall back to WASM on non-cancellation errors).
+     */
+    async decodeToCanvas(
+        buffer: ArrayBuffer,
+        parsed: ParsedHeicWebCodecs,
+        ctx: CanvasRenderingContext2D,
+        targetW: number,
+        targetH: number,
+        isCancelled: () => boolean,
+        onFirstFrame?: () => void
+    ): Promise<boolean> {
+        const ctors = getWebCodecsCtors();
+        if (!ctors) return false;
+        const supportedCodec = await this.resolveSupportedCodec(parsed);
+        if (!supportedCodec) return false;
+        if (isCancelled()) return false;
+
+        await this.acquire();
+        if (isCancelled()) {
+            this.release();
+            return false;
+        }
+
+        const bytes = new Uint8Array(buffer);
+        let decoder: WebCodecsVideoDecoder | null = null;
+        let firstFrameFired = false;
+        let decodeError: Error | null = null;
+        let decodedFrames = 0;
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+        applyHeifTransform(
+            ctx,
+            parsed.rotationCCW,
+            parsed.mirrorAxis,
+            parsed.rawWidth,
+            parsed.rawHeight,
+            targetW,
+            targetH
+        );
+
+        try {
+            decoder = new ctors.VideoDecoder({
+                output: (frame: WebCodecsVideoFrame) => {
+                    try {
+                        const tileIdx = frame.timestamp;
+                        if (tileIdx >= 0 && tileIdx < parsed.tiles.length) {
+                            const ty = Math.floor(tileIdx / parsed.cols);
+                            const tx = tileIdx % parsed.cols;
+                            const srcX0 = tx * parsed.tileWidth;
+                            const srcY0 = ty * parsed.tileHeight;
+                            const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
+                            const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
+                            if (validW > 0 && validH > 0) {
+                                ctx.drawImage(
+                                    frame as unknown as CanvasImageSource,
+                                    0,
+                                    0,
+                                    validW,
+                                    validH,
+                                    srcX0,
+                                    srcY0,
+                                    validW,
+                                    validH
+                                );
+                            }
+                            decodedFrames++;
+                            if (!firstFrameFired) {
+                                firstFrameFired = true;
+                                onFirstFrame?.();
+                            }
+                        }
+                    } finally {
+                        frame.close();
+                    }
+                },
+                error: (err: Error) => {
+                    decodeError = err instanceof Error ? err : new Error(String(err));
+                }
+            });
+
+            decoder.configure({
+                codec: supportedCodec,
+                codedWidth: parsed.tileWidth,
+                codedHeight: parsed.tileHeight,
+                description: parsed.hvcc,
+                hardwareAcceleration: 'prefer-hardware',
+                optimizeForLatency: true
+            });
+
+            // Feed tiles with backpressure so mobile MediaCodec input queues are never flooded.
+            const MAX_INFLIGHT = 6;
+            for (let i = 0; i < parsed.tiles.length; i++) {
+                if (decodeError) throw decodeError;
+                if (isCancelled()) return false;
+
+                while (decoder.decodeQueueSize >= MAX_INFLIGHT) {
+                    if (decodeError) throw decodeError;
+                    if (isCancelled()) return false;
+                    await new Promise<void>(resolve => {
+                        let done = false;
+                        const finish = () => {
+                            if (done) return;
+                            done = true;
+                            if (decoder) decoder.ondequeue = null;
+                            resolve();
+                        };
+                        if (decoder) decoder.ondequeue = finish;
+                        setTimeout(finish, 8);
+                    });
+                }
+
+                const tileData = extractTileData(bytes, parsed.idatOffset, parsed.tiles[i]);
+                const chunk = new ctors.EncodedVideoChunk({
+                    type: 'key',
+                    timestamp: i,
+                    data: tileData
+                });
+                decoder.decode(chunk);
+            }
+
+            // Guard flush() with a timeout so a stalled hardware driver falls back cleanly to WASM.
+            await Promise.race([
+                decoder.flush(),
+                new Promise<never>((_, reject) =>
+                    setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000)
+                )
+            ]);
+            if (decodeError) throw decodeError;
+            return decodedFrames === parsed.tiles.length;
+        } finally {
+            ctx.restore();
+            if (decoder && decoder.state !== 'closed') {
+                try {
+                    decoder.close();
+                } catch {
+                    // Ignore close error.
+                }
+            }
+            this.release();
+        }
+    }
+}
