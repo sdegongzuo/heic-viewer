@@ -971,6 +971,7 @@ export interface Canvas2DContextLike {
         dw: number,
         dh: number
     ): void;
+    getImageData?(sx: number, sy: number, sw: number, sh: number): unknown;
 }
 
 function getWebCodecsCtors(): {
@@ -1056,6 +1057,7 @@ function applyHeifTransform(
 }
 
 const MAX_INFLIGHT_PER_DECODER = 4;
+const GPU_FLUSH_BATCH_SIZE = 2;
 
 export class WebCodecsHeicDecoder {
     private supportCache = new Map<string, Promise<string | null>>();
@@ -1190,24 +1192,24 @@ export class WebCodecsHeicDecoder {
         );
 
         try {
+            let pendingThumbFrame: WebCodecsVideoFrame | null = null;
             decoder = new ctors.VideoDecoder({
                 output: (frame: WebCodecsVideoFrame) => {
-                    try {
-                        if (!drawn && !isCancelled()) {
-                            ctx.drawImage(
-                                frame as unknown as CanvasImageSource,
-                                0,
-                                0,
-                                thumb.rawWidth,
-                                thumb.rawHeight,
-                                0,
-                                0,
-                                postRotW,
-                                postRotH
-                            );
-                            drawn = true;
-                        }
-                    } finally {
+                    if (!drawn && !isCancelled()) {
+                        ctx.drawImage(
+                            frame as unknown as CanvasImageSource,
+                            0,
+                            0,
+                            thumb.rawWidth,
+                            thumb.rawHeight,
+                            0,
+                            0,
+                            postRotW,
+                            postRotH
+                        );
+                        drawn = true;
+                        pendingThumbFrame = frame;
+                    } else {
                         frame.close();
                     }
                 },
@@ -1236,6 +1238,15 @@ export class WebCodecsHeicDecoder {
                 decoder.flush(),
                 new Promise<never>((_, reject) => setTimeout(() => reject(new Error('thmb flush timeout')), 4000))
             ]);
+            if (pendingThumbFrame) {
+                try {
+                    ctx.getImageData?.(0, 0, 1, 1);
+                } catch {
+                    // Ignore readback error.
+                }
+                (pendingThumbFrame as WebCodecsVideoFrame).close();
+                pendingThumbFrame = null;
+            }
             if (decodeError) return false;
             return drawn;
         } catch {
@@ -1298,47 +1309,70 @@ export class WebCodecsHeicDecoder {
         const scaleX = postRotW / parsed.rawWidth;
         const scaleY = postRotH / parsed.rawHeight;
 
+        // Keep drawn VideoFrames alive until Canvas2D GPU commands are committed via a 1x1 readback,
+        // preventing Chromium/Android MediaCodec from freeing/zeroing AHardwareBuffers (green blocks)
+        // before Skia finishes rasterizing deferred drawImage calls.
+        const drawnBatch: WebCodecsVideoFrame[] = [];
+        const commitAndReleaseBatch = () => {
+            if (drawnBatch.length === 0) return;
+            try {
+                ctx.getImageData?.(0, 0, 1, 1);
+            } catch {
+                // Ignore readback error.
+            }
+            while (drawnBatch.length > 0) {
+                const f = drawnBatch.pop()!;
+                try {
+                    f.close();
+                } catch {
+                    // Ignore.
+                }
+            }
+        };
+
         try {
             decoder = new ctors.VideoDecoder({
                 output: (frame: WebCodecsVideoFrame) => {
-                    try {
-                        const tileIdx = frame.timestamp;
-                        if (tileIdx >= 0 && tileIdx < parsed.tiles.length) {
-                            const ty = Math.floor(tileIdx / parsed.cols);
-                            const tx = tileIdx % parsed.cols;
-                            const srcX0 = tx * parsed.tileWidth;
-                            const srcY0 = ty * parsed.tileHeight;
-                            const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
-                            const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
-                            if (validW > 0 && validH > 0) {
-                                // Snap destination rects to integer pixels so adjacent tiles never leave sub-pixel seams.
-                                const dx0 = Math.floor(srcX0 * scaleX);
-                                const dy0 = Math.floor(srcY0 * scaleY);
-                                const dx1 = tx === parsed.cols - 1
-                                    ? postRotW
-                                    : Math.ceil((srcX0 + validW) * scaleX);
-                                const dy1 = ty === parsed.rows - 1
-                                    ? postRotH
-                                    : Math.ceil((srcY0 + validH) * scaleY);
-                                ctx.drawImage(
-                                    frame as unknown as CanvasImageSource,
-                                    0,
-                                    0,
-                                    validW,
-                                    validH,
-                                    dx0,
-                                    dy0,
-                                    Math.max(1, dx1 - dx0),
-                                    Math.max(1, dy1 - dy0)
-                                );
-                            }
-                            decodedFrames++;
-                            if (!firstFrameFired) {
-                                firstFrameFired = true;
-                                onFirstFrame?.();
-                            }
+                    const tileIdx = frame.timestamp;
+                    if (tileIdx >= 0 && tileIdx < parsed.tiles.length) {
+                        const ty = Math.floor(tileIdx / parsed.cols);
+                        const tx = tileIdx % parsed.cols;
+                        const srcX0 = tx * parsed.tileWidth;
+                        const srcY0 = ty * parsed.tileHeight;
+                        const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
+                        const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
+                        if (validW > 0 && validH > 0) {
+                            // Snap destination rects to integer pixels so adjacent tiles never leave sub-pixel seams.
+                            const dx0 = Math.floor(srcX0 * scaleX);
+                            const dy0 = Math.floor(srcY0 * scaleY);
+                            const dx1 = tx === parsed.cols - 1
+                                ? postRotW
+                                : Math.ceil((srcX0 + validW) * scaleX);
+                            const dy1 = ty === parsed.rows - 1
+                                ? postRotH
+                                : Math.ceil((srcY0 + validH) * scaleY);
+                            ctx.drawImage(
+                                frame as unknown as CanvasImageSource,
+                                0,
+                                0,
+                                validW,
+                                validH,
+                                dx0,
+                                dy0,
+                                Math.max(1, dx1 - dx0),
+                                Math.max(1, dy1 - dy0)
+                            );
                         }
-                    } finally {
+                        decodedFrames++;
+                        if (!firstFrameFired) {
+                            firstFrameFired = true;
+                            onFirstFrame?.();
+                        }
+                        drawnBatch.push(frame);
+                        if (drawnBatch.length >= GPU_FLUSH_BATCH_SIZE) {
+                            commitAndReleaseBatch();
+                        }
+                    } else {
                         frame.close();
                     }
                 },
@@ -1392,9 +1426,11 @@ export class WebCodecsHeicDecoder {
                     setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000)
                 )
             ]);
+            commitAndReleaseBatch();
             if (decodeError) throw decodeError;
             return decodedFrames === parsed.tiles.length;
         } finally {
+            commitAndReleaseBatch();
             ctx.restore();
             if (decoder && decoder.state !== 'closed') {
                 try {
