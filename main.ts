@@ -187,6 +187,7 @@ interface InspectResult {
     width: number;
     height: number;
     hasAlpha: boolean;
+    lumaBits: number;
     hasThumbnail: boolean;
     thumbW: number;
     thumbH: number;
@@ -216,13 +217,20 @@ interface WorkerReadyMsg {
     error?: string;
 }
 
+interface WorkerCacheEvictedMsg {
+    type: 'cacheEvicted';
+    fileKey: string;
+}
+
 type WorkerResponse =
     | WorkerReadyMsg
+    | WorkerCacheEvictedMsg
     | ({ id: number; ok: true; kind: 'inspect' } & InspectResult)
     | { id: number; ok: true; kind: 'bitmap'; bitmap: ImageBitmap; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
     | { id: number; ok: true; kind: 'blob'; blob: Blob; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
     | { id: number; ok: true; kind: 'rgba'; rgba: ArrayBuffer; width: number; height: number; downscaled: boolean; hasAlpha: boolean }
     | { id: number; ok: true; kind: 'tileSlice'; bitmap: ImageBitmap; dstY: number; sliceH: number }
+    | { id: number; ok: true; kind: 'encodedBlob'; blob: Blob }
     | { id: number; ok: false; error: string };
 
 class JobCancelledError extends Error {
@@ -234,7 +242,9 @@ class JobCancelledError extends Error {
 
 interface QueuedWorkerJob {
     payload: Record<string, unknown>;
-    transfer: Transferable[];
+    transfer?: Transferable[];
+    fileKey?: string;
+    sourceBuffer?: ArrayBuffer;
     getPriority: () => number;
     isCancelled?: () => boolean;
     resolve: (res: WorkerResponse) => void;
@@ -245,6 +255,8 @@ interface WorkerSlot {
     worker: Worker;
     ready: boolean;
     busy: boolean;
+    cachedFileKey: string | null;
+    cachedAt: number;
     currentJob: QueuedWorkerJob | null;
 }
 
@@ -294,12 +306,10 @@ class HeicWorkerPool {
         });
     }
 
-    inspect(buffer: ArrayBuffer, getPriority: () => number): Promise<InspectResult> {
-        // Copy small? No, inspect needs the buffer; clone so caller retains original for tile/full decode.
-        const copy = buffer.slice(0);
+    inspect(fileKey: string, buffer: ArrayBuffer, getPriority: () => number): Promise<InspectResult> {
         return this.enqueue(
-            { type: 'inspect', buffer: copy },
-            [copy],
+            { type: 'inspect', fileKey },
+            { fileKey, sourceBuffer: buffer },
             getPriority
         ).then(res => {
             if ('kind' in res && res.kind === 'inspect') {
@@ -307,6 +317,7 @@ class HeicWorkerPool {
                     width: res.width,
                     height: res.height,
                     hasAlpha: res.hasAlpha,
+                    lumaBits: res.lumaBits ?? 8,
                     hasThumbnail: res.hasThumbnail,
                     thumbW: res.thumbW,
                     thumbH: res.thumbH,
@@ -318,39 +329,56 @@ class HeicWorkerPool {
     }
 
     decodeThumbnail(
+        fileKey: string,
         buffer: ArrayBuffer,
         maxDimension: number,
         getPriority: () => number,
         isCancelled?: () => boolean
     ): Promise<DecodedOutput> {
-        const copy = buffer.slice(0);
         return this.enqueue(
-            { type: 'decodeThumbnail', buffer: copy, maxDimension },
-            [copy],
+            { type: 'decodeThumbnail', fileKey, maxDimension },
+            { fileKey, sourceBuffer: buffer },
             getPriority,
             isCancelled
         ).then(res => this.toDecodedOutput(res));
     }
 
     decodeFull(
+        fileKey: string,
         buffer: ArrayBuffer,
         maxDimension: number,
         hasAlphaHint: boolean | undefined,
         getPriority: () => number,
         isCancelled?: () => boolean
     ): Promise<DecodedOutput> {
-        const copy = buffer.slice(0);
         return this.enqueue(
-            { type: 'decodeFull', buffer: copy, maxDimension, hasAlphaHint },
-            [copy],
+            { type: 'decodeFull', fileKey, maxDimension, hasAlphaHint },
+            { fileKey, sourceBuffer: buffer },
             getPriority,
             isCancelled
         ).then(res => this.toDecodedOutput(res));
     }
 
+    encodeBitmap(bitmap: ImageBitmap, hasAlpha: boolean): Promise<Blob> {
+        // Low priority (50000) so idle cache encoding never delays visible or prefetched decodes.
+        return this.enqueue(
+            { type: 'encodeBitmap', bitmap, hasAlpha },
+            { transfer: [bitmap] },
+            () => 50000
+        ).then(res => {
+            if ('kind' in res && res.kind === 'encodedBlob') {
+                return res.blob;
+            }
+            throw new Error('unexpected encodeBitmap response');
+        });
+    }
+
     async decodeTiledParallel(
+        fileKey: string,
         buffer: ArrayBuffer,
         tiling: TilingInfo,
+        hasAlpha: boolean,
+        lumaBits: number,
         targetW: number,
         targetH: number,
         getPriority: () => number,
@@ -360,28 +388,29 @@ class HeicWorkerPool {
         const { numCols, numRows, tileW, tileH, imgW, imgH } = tiling;
         const scaleY = targetH / imgH;
 
-        // Split rows across available workers so even a single 48MP/73MP image saturates multiple cores.
-        const sliceCount = Math.min(numRows, Math.max(2, this.maxWorkers));
+        // 1-row work-stealing dispatch: workers dynamically pull the next row as soon as they finish,
+        // eliminating straggler tails and painting top-to-bottom in ~100-250ms first-row latency.
+        // Because each worker caches the parsed heif_context for fileKey, buffer is cloned at most
+        // once per worker slot (not once per row).
         const promises: Promise<void>[] = [];
 
-        for (let s = 0; s < sliceCount; s++) {
-            const rowStart = Math.floor((s * numRows) / sliceCount);
-            const rowEnd = Math.floor(((s + 1) * numRows) / sliceCount);
-            if (rowEnd <= rowStart) continue;
-
+        for (let row = 0; row < numRows; row++) {
+            const rowStart = row;
+            const rowEnd = row + 1;
             const dstY = Math.floor(rowStart * tileH * scaleY);
             const dstEnd = rowEnd === numRows
                 ? targetH
                 : Math.min(targetH, Math.ceil(rowEnd * tileH * scaleY));
             const sliceH = Math.max(1, dstEnd - dstY);
 
-            const copy = buffer.slice(0);
-            // Slightly prefer top slices so progressive rendering paints top-to-bottom smoothly.
-            const sliceBias = s * 0.5;
+            // Slightly prefer top rows so progressive rendering paints top-to-bottom smoothly.
+            const rowBias = row * 0.25;
             const p = this.enqueue(
                 {
                     type: 'decodeTileSlice',
-                    buffer: copy,
+                    fileKey,
+                    hasAlpha,
+                    lumaBits,
                     rowStart,
                     rowEnd,
                     numCols,
@@ -394,8 +423,8 @@ class HeicWorkerPool {
                     dstY,
                     sliceH
                 },
-                [copy],
-                () => getPriority() + sliceBias,
+                { fileKey, sourceBuffer: buffer },
+                () => getPriority() + rowBias,
                 isCancelled
             ).then(res => {
                 if ('kind' in res && res.kind === 'tileSlice') {
@@ -520,12 +549,21 @@ class HeicWorkerPool {
 
     private enqueue(
         payload: Record<string, unknown>,
-        transfer: Transferable[],
+        opts: { transfer?: Transferable[]; fileKey?: string; sourceBuffer?: ArrayBuffer },
         getPriority: () => number,
         isCancelled?: () => boolean
     ): Promise<WorkerResponse> {
         return new Promise((resolve, reject) => {
-            this.queue.push({ payload, transfer, getPriority, isCancelled, resolve, reject });
+            this.queue.push({
+                payload,
+                transfer: opts.transfer,
+                fileKey: opts.fileKey,
+                sourceBuffer: opts.sourceBuffer,
+                getPriority,
+                isCancelled,
+                resolve,
+                reject
+            });
             void this.ensureWasmModule()
                 .then(() => this.pump())
                 .catch(err => {
@@ -536,10 +574,18 @@ class HeicWorkerPool {
 
     private createSlot(): WorkerSlot {
         const worker = new Worker(this.ensureWorkerUrl());
-        const slot: WorkerSlot = { worker, ready: false, busy: false, currentJob: null };
+        const slot: WorkerSlot = { worker, ready: false, busy: false, cachedFileKey: null, cachedAt: 0, currentJob: null };
 
         worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
             const res = event.data;
+
+            if ('type' in res && res.type === 'cacheEvicted') {
+                if (slot.cachedFileKey === res.fileKey) {
+                    slot.cachedFileKey = null;
+                    slot.cachedAt = 0;
+                }
+                return;
+            }
 
             if ('type' in res && res.type === 'ready') {
                 if (res.ok) {
@@ -628,8 +674,8 @@ class HeicWorkerPool {
         if (!this.wasmReady) return;
 
         while (this.queue.length > 0) {
-            let slot = this.slots.find(s => s.ready && !s.busy);
-            if (!slot) {
+            const idleSlots = this.slots.filter(s => s.ready && !s.busy);
+            if (idleSlots.length === 0) {
                 if (this.slots.length < this.maxWorkers) {
                     try {
                         this.createSlot();
@@ -644,10 +690,30 @@ class HeicWorkerPool {
             const job = this.popBestJob();
             if (!job) return;
 
+            // Prefer an idle worker that already holds this file's parsed heif_context (0-copy cache affinity).
+            const now = Date.now();
+            const isFreshCache = (s: WorkerSlot, key: string) =>
+                s.cachedFileKey === key && (now - s.cachedAt) < 6000;
+            const slot = (job.fileKey ? idleSlots.find(s => isFreshCache(s, job.fileKey!)) : undefined) || idleSlots[0];
+
             slot.busy = true;
             slot.currentJob = job;
             const id = this.nextId++;
-            slot.worker.postMessage({ ...job.payload, id }, job.transfer);
+
+            const msg: Record<string, unknown> = { ...job.payload, id };
+            const transfer: Transferable[] = job.transfer ? [...job.transfer] : [];
+
+            if (job.fileKey && job.sourceBuffer) {
+                if (!isFreshCache(slot, job.fileKey)) {
+                    const copy = job.sourceBuffer.slice(0);
+                    msg.buffer = copy;
+                    transfer.push(copy);
+                    slot.cachedFileKey = job.fileKey;
+                }
+                slot.cachedAt = now;
+            }
+
+            slot.worker.postMessage(msg, transfer);
         }
     }
 }
@@ -899,6 +965,19 @@ export default class HeicViewerPlugin extends Plugin {
             maxDimension: maxDim,
             started: false
         };
+
+        // Synchronous first-screen fast path: if already inside or near the viewport,
+        // skip the IntersectionObserver round-trip and start I/O + decoding immediately.
+        const rect = placeholder.getBoundingClientRect();
+        const vh = activeWindow?.innerHeight || window.innerHeight || 900;
+        if (rect.height > 0 && rect.bottom >= -500 && rect.top <= vh + 500) {
+            obsEntry.started = true;
+            placeholder.setText('Decoding HEIC…');
+            void this.readBinaryPrefetched(file);
+            void this.renderLive(obsEntry);
+            return;
+        }
+
         this.observedMap.set(placeholder, obsEntry);
         this.intersectionObserver?.observe(placeholder);
     }
@@ -970,11 +1049,12 @@ export default class HeicViewerPlugin extends Plugin {
         const getPriority = () => viewportPriorityFor(embed);
         const isCancelled = () => isElementFarOutOfView(embed);
 
+        const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const task = (async (): Promise<DecodedEntry> => {
             const buffer = await this.readBinaryPrefetched(file);
             if (isCancelled()) throw new JobCancelledError();
 
-            const info = await this.pool.inspect(buffer, getPriority);
+            const info = await this.pool.inspect(fileKey, buffer, getPriority);
             if (isCancelled()) throw new JobCancelledError();
 
             const { targetW, targetH, downscaled } = computeTargetSize(info.width, info.height, maxDimension);
@@ -984,7 +1064,7 @@ export default class HeicViewerPlugin extends Plugin {
                 info.hasThumbnail &&
                 Math.max(info.thumbW, info.thumbH) >= Math.max(targetW, targetH) * 0.85
             ) {
-                const thumbOut = await this.pool.decodeThumbnail(buffer, maxDimension, getPriority, isCancelled);
+                const thumbOut = await this.pool.decodeThumbnail(fileKey, buffer, maxDimension, getPriority, isCancelled);
                 return await this.presentOutputOnCanvas(embed, placeholder, file, src, thumbOut, true, info.hasAlpha, key);
             }
 
@@ -995,7 +1075,7 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Optional instant preview: if embedded thumbnail exists, paint it immediately as a blurry-free base layer.
             if (info.hasThumbnail) {
-                void this.pool.decodeThumbnail(buffer, Math.max(info.thumbW, info.thumbH), () => getPriority() - 1, isCancelled)
+                void this.pool.decodeThumbnail(fileKey, buffer, Math.max(info.thumbW, info.thumbH), () => getPriority() - 1, isCancelled)
                     .then(thumbOut => {
                         if (!canvas.isConnected) {
                             thumbOut.bitmap?.close();
@@ -1013,14 +1093,17 @@ export default class HeicViewerPlugin extends Plugin {
                     });
             }
 
-            // Fast path B: Parallel Grid-Tile decoding across multiple workers with progressive row painting!
+            // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
             let tiledSuccess = false;
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
                 try {
                     let firstSlice = true;
                     await this.pool.decodeTiledParallel(
+                        fileKey,
                         buffer,
                         info.tiling,
+                        info.hasAlpha,
+                        info.lumaBits,
                         targetW,
                         targetH,
                         getPriority,
@@ -1046,13 +1129,13 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Fast path C: Whole-image decode -> createImageBitmap resize -> direct canvas paint.
             if (!tiledSuccess) {
-                const out = await this.pool.decodeFull(buffer, maxDimension, info.hasAlpha, getPriority, isCancelled);
+                const out = await this.pool.decodeFull(fileKey, buffer, maxDimension, info.hasAlpha, getPriority, isCancelled);
                 if (placeholder.isConnected) placeholder.remove();
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
                 canvas.setAttribute('data-heic-painted', 'full');
             }
 
-            // Encode to compact JPEG (opaque) or WebP (alpha) in idle time for in-memory LRU cache.
+            // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
             const entry = await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha);
             return entry;
         })();
@@ -1137,6 +1220,18 @@ export default class HeicViewerPlugin extends Plugin {
         return await this.finalizeCanvasToCache(canvas, cacheKey, out.width, out.height, downscaled, hasAlpha);
     }
 
+    private async encodeCanvasOffMainThread(canvas: HTMLCanvasElement, hasAlpha: boolean): Promise<Blob> {
+        if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
+            try {
+                const bmp = await createImageBitmap(canvas);
+                return await this.pool.encodeBitmap(bmp, hasAlpha);
+            } catch {
+                // Fall back to main-thread canvas.toBlob.
+            }
+        }
+        return await canvasToBlob(canvas, hasAlpha);
+    }
+
     private finalizeCanvasToCache(
         canvas: HTMLCanvasElement,
         cacheKey: string,
@@ -1147,7 +1242,7 @@ export default class HeicViewerPlugin extends Plugin {
     ): Promise<DecodedEntry> {
         return new Promise((resolve, reject) => {
             scheduleIdle(() => {
-                canvasToBlob(canvas, hasAlpha)
+                this.encodeCanvasOffMainThread(canvas, hasAlpha)
                     .then(blob => {
                         const entry: DecodedEntry = {
                             url: URL.createObjectURL(blob),
@@ -1226,9 +1321,10 @@ export default class HeicViewerPlugin extends Plugin {
         const existing = this.pendingFull.get(fullKey);
         if (existing) return existing;
 
+        const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const task = (async () => {
             const buffer = await this.readBinaryPrefetched(file);
-            const info = await this.pool.inspect(buffer, () => -1000);
+            const info = await this.pool.inspect(fileKey, buffer, () => -1000);
             const { targetW, targetH } = computeTargetSize(info.width, info.height, LIGHTBOX_ZOOM_MAX_DIMENSION);
 
             let blob: Blob;
@@ -1240,8 +1336,11 @@ export default class HeicViewerPlugin extends Plugin {
                 if (!ctx) throw new Error('no 2d canvas context');
 
                 await this.pool.decodeTiledParallel(
+                    fileKey,
                     buffer,
                     info.tiling,
+                    info.hasAlpha,
+                    info.lumaBits,
                     targetW,
                     targetH,
                     () => -1000,
@@ -1251,9 +1350,9 @@ export default class HeicViewerPlugin extends Plugin {
                         slice.bitmap.close();
                     }
                 );
-                blob = await canvasToBlob(canvas, info.hasAlpha);
+                blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
             } else {
-                const out = await this.pool.decodeFull(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, info.hasAlpha, () => -1000);
+                const out = await this.pool.decodeFull(fileKey, buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, info.hasAlpha, () => -1000);
                 if (out.kind === 'blob' && out.blob) {
                     blob = out.blob;
                 } else {
@@ -1263,7 +1362,7 @@ export default class HeicViewerPlugin extends Plugin {
                     const ctx = canvas.getContext('2d');
                     if (!ctx) throw new Error('no 2d canvas context');
                     this.drawOutputToCanvas(ctx, out, out.width, out.height);
-                    blob = await canvasToBlob(canvas, info.hasAlpha);
+                    blob = await this.encodeCanvasOffMainThread(canvas, info.hasAlpha);
                 }
             }
 
