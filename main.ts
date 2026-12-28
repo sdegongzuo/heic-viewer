@@ -1438,6 +1438,7 @@ class HeicLightbox {
     private root: HTMLElement;
     private imgEl!: HTMLImageElement;
     private closed = false;
+    private usingModal = false;
 
     private scale = 1;
     private tx = 0;
@@ -1458,6 +1459,11 @@ class HeicLightbox {
         if (event.key === 'Escape') this.close();
     };
 
+    private onDialogCancel = (event: Event) => {
+        event.preventDefault();
+        this.close();
+    };
+
     constructor(
         imageUrl: string,
         private settings: HeicViewerSettings,
@@ -1465,7 +1471,10 @@ class HeicLightbox {
     ) {
         this.invert = settings.invertColors;
 
-        this.root = activeDocument.createElement('div');
+        // Use native <dialog> top-layer when supported so the lightbox always sits above
+        // Obsidian's mobile header bar, floating action buttons, and any high z-index UI.
+        const supportsDialog = typeof HTMLDialogElement !== 'undefined';
+        this.root = activeDocument.createElement(supportsDialog ? 'dialog' : 'div');
         this.root.addClass('heic-lightbox');
         this.root.setCssStyles({
             position: 'fixed',
@@ -1473,7 +1482,14 @@ class HeicLightbox {
             right: '0',
             bottom: '0',
             left: '0',
-            zIndex: '9999',
+            width: '100%',
+            height: '100%',
+            maxWidth: 'none',
+            maxHeight: 'none',
+            margin: '0',
+            padding: '0',
+            border: 'none',
+            zIndex: '2147483647',
             overflow: 'hidden',
             cursor: 'grab',
             touchAction: 'none'
@@ -1500,6 +1516,16 @@ class HeicLightbox {
     open() {
         activeDocument.body.appendChild(this.root);
         activeDocument.addEventListener('keydown', this.onKeyDown);
+        const dialog = this.root as unknown as { showModal?: () => void };
+        if (typeof dialog.showModal === 'function') {
+            try {
+                this.root.addEventListener('cancel', this.onDialogCancel);
+                dialog.showModal();
+                this.usingModal = true;
+            } catch {
+                this.usingModal = false;
+            }
+        }
     }
 
     upgradeImage(fullUrl: string) {
@@ -1511,6 +1537,16 @@ class HeicLightbox {
         if (this.closed) return;
         this.closed = true;
         activeDocument.removeEventListener('keydown', this.onKeyDown);
+        if (this.usingModal) {
+            this.root.removeEventListener('cancel', this.onDialogCancel);
+            const dialog = this.root as unknown as { close?: () => void };
+            try {
+                dialog.close?.();
+            } catch {
+                // Ignore if already closed.
+            }
+            this.usingModal = false;
+        }
         this.root.remove();
     }
 

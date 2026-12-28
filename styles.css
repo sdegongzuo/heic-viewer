@@ -10,3 +10,7 @@
     border: none !important;
     box-shadow: none !important;
 }
+
+dialog.heic-lightbox::backdrop {
+    background: transparent;
+}
