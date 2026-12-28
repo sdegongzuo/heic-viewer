@@ -99,16 +99,6 @@ function readEmbedSize(embed: HTMLElement): { width?: number; height?: number } 
     return {};
 }
 
-function targetMaxDimensionForEmbed(embed: HTMLElement): number {
-    const { width, height } = readEmbedSize(embed);
-    const explicit = Math.max(width ?? 0, height ?? 0);
-    if (explicit <= 0) return INLINE_MAX_DIMENSION;
-    const dpr = typeof window !== 'undefined' && window.devicePixelRatio ? Math.min(window.devicePixelRatio, 3) : 1;
-    // Bucket to multiples of 128px so similar sizes hit the same cache entry.
-    const desired = Math.ceil((explicit * dpr) / 128) * 128;
-    return Math.max(128, Math.min(INLINE_MAX_DIMENSION, desired));
-}
-
 function get2DContext(
     canvas: HTMLCanvasElement,
     colorSpace?: HeicColorSpace
@@ -179,16 +169,6 @@ function viewportPriorityFor(el: HTMLElement | null): number {
     // Near viewport (within prefetch margin): medium priority.
     const dist = rect.top < 0 ? -rect.bottom : rect.top - vh;
     return 10000 + dist;
-}
-
-function isElementFarOutOfView(el: HTMLElement | null): boolean {
-    if (!el || !el.isConnected) return true;
-    const rect = el.getBoundingClientRect();
-    // Inline wrapper spans may report 0x0 before layout settles; never treat them as scrolled away.
-    if (rect.width === 0 && rect.height === 0) return false;
-    const vh = activeWindow?.innerHeight || window.innerHeight || 900;
-    // Keep decoding if within +/- 1800px of viewport (matches 1000px prefetch rootMargin with safe buffer).
-    return rect.bottom < -1800 || rect.top > vh + 1800;
 }
 
 /* ========================================================================== *
@@ -921,8 +901,30 @@ interface ObservedEmbed {
     file: TFile;
     src: string;
     placeholder: HTMLElement;
-    maxDimension: number;
     started: boolean;
+}
+
+interface LiveTarget {
+    embed: HTMLElement;
+    placeholder: HTMLElement;
+    src: string;
+    mountedCanvas: HTMLCanvasElement | null;
+    paintedFull: boolean;
+}
+
+interface ActiveDecodeJob {
+    key: string;
+    file: TFile;
+    targets: Map<HTMLElement, LiveTarget>;
+    previewCanvas: HTMLCanvasElement | null;
+    previewW: number;
+    previewH: number;
+    fullCanvas: HTMLCanvasElement | null;
+    fullW: number;
+    fullH: number;
+    downscaled: boolean;
+    hasAlpha: boolean;
+    promise: Promise<DecodedEntry>;
 }
 
 export default class HeicViewerPlugin extends Plugin {
@@ -934,10 +936,7 @@ export default class HeicViewerPlugin extends Plugin {
     private cache = new Map<string, DecodedEntry>();
     private cacheOrder: string[] = [];
     private totalCacheBytes = 0;
-    private readyCanvas = new Map<string, { canvas: HTMLCanvasElement; width: number; height: number; downscaled: boolean; hasAlpha: boolean }>();
-    private readyPreview = new Map<string, { canvas: HTMLCanvasElement; width: number; height: number }>();
-    private pending = new Map<string, Promise<DecodedEntry>>();
-    private pendingEmbeds = new Map<string, Set<HTMLElement>>();
+    private activeJobs = new Map<string, ActiveDecodeJob>();
     private pendingFull = new Map<string, Promise<string>>();
     private readPrefetch = new Map<string, Promise<ArrayBuffer>>();
     private readonly MAX_CACHE_BYTES = Platform.isMobileApp ? 60 * 1024 * 1024 : 150 * 1024 * 1024;
@@ -953,7 +952,17 @@ export default class HeicViewerPlugin extends Plugin {
     private heicIndexBuilt = false;
     private heicByPath = new Map<string, TFile>();
     private heicByName = new Map<string, TFile[]>();
-    private mobileRangeSupported: boolean | null = null;
+
+    private debugLog(event: string, detail: string) {
+        try {
+            const g = window as unknown as { __heicDebugLog?: string[] };
+            if (!g.__heicDebugLog) g.__heicDebugLog = [];
+            g.__heicDebugLog.push(`${Math.round(performance.now())}ms ${event} ${detail}`);
+            if (g.__heicDebugLog.length > 60) g.__heicDebugLog.shift();
+        } catch {
+            // Ignore.
+        }
+    }
 
     private async loadExternalWasmBytes(): Promise<Uint8Array> {
         const pluginDir = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
@@ -1042,10 +1051,20 @@ export default class HeicViewerPlugin extends Plugin {
                     }
                     continue;
                 }
+                const target = m.target;
+                if (
+                    target &&
+                    target.instanceOf(HTMLElement) &&
+                    target.classList.contains('internal-embed') &&
+                    !target.querySelector('.heic-own')
+                ) {
+                    this.scheduleScan(target);
+                }
                 for (let i = 0; i < m.addedNodes.length; i++) {
                     const node = m.addedNodes[i];
                     if (node.nodeType !== Node.ELEMENT_NODE) continue;
                     const el = node as HTMLElement;
+                    if (el.classList.contains('heic-own')) continue;
                     if (
                         el.classList.contains('internal-embed') ||
                         el.querySelector('.internal-embed')
@@ -1081,21 +1100,21 @@ export default class HeicViewerPlugin extends Plugin {
             }
         }));
         this.registerEvent(this.app.vault.on('modify', f => {
-            const lower = f.path.toLowerCase();
-            if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
-                // If a newly uploaded/synced HEIC finishes writing, re-render any embeds displaying it.
-                activeDocument.querySelectorAll('.internal-embed').forEach(el => {
-                    if (!el.instanceOf(HTMLElement)) return;
-                    const rawSrc = el.getAttribute('src');
-                    if (!rawSrc) return;
-                    const src = rawSrc.split('|')[0].trim();
-                    const resolved = this.resolveHeicFile(src);
-                    if (resolved && resolved.path === f.path) {
-                        this.processedEmbeds.delete(el);
-                        this.scheduleScan(el);
-                    }
-                });
-            }
+            if (!(f instanceof TFile)) return;
+            if (!this.isHeicPath(f.path)) return;
+            const newKey = this.cacheKey(f);
+            // Only re-render embeds whose rendered file version actually changed.
+            activeDocument.querySelectorAll('.internal-embed').forEach(el => {
+                if (!el.instanceOf(HTMLElement)) return;
+                const rawSrc = el.getAttribute('src');
+                if (!rawSrc) return;
+                const src = rawSrc.split('|')[0].trim();
+                const resolved = this.resolveHeicFile(src);
+                if (resolved && resolved.path === f.path && el.getAttribute('data-heic-key') !== newKey) {
+                    this.processedEmbeds.delete(el);
+                    this.scheduleScan(el);
+                }
+            });
         }));
         this.registerDomEvent(activeDocument, 'visibilitychange', () => {
             if (activeDocument.visibilityState === 'visible') {
@@ -1138,10 +1157,7 @@ export default class HeicViewerPlugin extends Plugin {
         this.cache.clear();
         this.cacheOrder = [];
         this.totalCacheBytes = 0;
-        this.readyCanvas.clear();
-        this.readyPreview.clear();
-        this.pending.clear();
-        this.pendingEmbeds.clear();
+        this.activeJobs.clear();
         this.pendingFull.clear();
         this.readPrefetch.clear();
         this.heicByPath.clear();
@@ -1226,26 +1242,8 @@ export default class HeicViewerPlugin extends Plugin {
         });
     }
 
-    private cacheKey(file: TFile, maxDimension: number): string {
-        return `${file.path}:${file.stat.mtime}:${file.stat.size}:${maxDimension}`;
-    }
-
-    private findCachedEntry(file: TFile, maxDimension: number): { key: string; entry: DecodedEntry } | null {
-        const exactKey = this.cacheKey(file, maxDimension);
-        const exact = this.cache.get(exactKey);
-        if (exact) return { key: exactKey, entry: exact };
-
-        // Reuse any already-cached entry for the exact same file version that has >= requested resolution
-        // (avoids re-decoding when switching between Knomo/Thino full-width and Diary resized embeds).
-        const prefix = `${file.path}:${file.stat.mtime}:${file.stat.size}:`;
-        for (const [k, entry] of this.cache.entries()) {
-            if (!k.startsWith(prefix)) continue;
-            const cachedDim = Number(k.slice(prefix.length));
-            if (cachedDim >= maxDimension) {
-                return { key: k, entry };
-            }
-        }
-        return null;
+    private cacheKey(file: TFile): string {
+        return `${file.path}:${file.stat.mtime}:${file.stat.size}`;
     }
 
     private isHeicPath(p: string): boolean {
@@ -1329,58 +1327,101 @@ export default class HeicViewerPlugin extends Plugin {
         const file = this.resolveHeicFile(src);
         if (!file) return;
 
+        const key = this.cacheKey(file);
         this.processedEmbeds.add(embed);
+        embed.setAttribute('data-heic-key', key);
         // Remove any stale cloned .heic-own placeholders left over from framework innerHTML copies.
         embed.querySelectorAll('.heic-own').forEach(node => node.remove());
 
-        const maxDim = targetMaxDimensionForEmbed(embed);
-        const key = this.cacheKey(file, maxDim);
-        const cachedHit = this.findCachedEntry(file, maxDim);
-        if (cachedHit) {
-            this.remember(cachedHit.key, cachedHit.entry);
-            this.showCachedImage(embed, file, cachedHit.entry, src);
+        // 1. Hot memory cache hit -> instant <img>.
+        const cached = this.cache.get(key);
+        if (cached) {
+            this.debugLog('ensure:cache', file.name);
+            this.remember(key, cached);
+            this.showCachedImage(embed, file, cached, src);
             return;
         }
 
-        // Instant zero-flash handoff if CodeMirror 6 (Live Preview) recreated this embed DOM node
-        // right after decode finished while idle JPEG cache encoding is still pending.
-        const ready = this.readyCanvas.get(key);
-        if (ready) {
-            const clone = this.createDisplayCanvas(embed, file, src, ready.width, ready.height, ready.downscaled, ready.hasAlpha, key, true);
-            const cloneCtx = clone.getContext('2d');
-            if (cloneCtx) {
-                cloneCtx.drawImage(ready.canvas, 0, 0);
-                clone.setAttribute('data-heic-painted', 'full');
-                return;
-            }
-            clone.remove();
-        }
-
-        // If full decode is still in-flight and an Exif/thmb preview already painted before
-        // CodeMirror 6 recycled this DOM node, reuse that preview canvas instead of flashing "Decoding HEIC…".
-        const prev = this.readyPreview.get(key);
-        if (prev && this.pending.has(key)) {
-            const previewClone = this.createDisplayCanvas(embed, file, src, prev.width, prev.height, true, false, key, true);
-            const previewCtx = previewClone.getContext('2d');
-            if (previewCtx) {
-                previewCtx.drawImage(prev.canvas, 0, 0);
-                const obsEntry: ObservedEmbed = {
+        // 2. Active decode job for this exact file version -> instant zero-flash handoff / join!
+        const activeJob = this.activeJobs.get(key);
+        if (activeJob) {
+            if (activeJob.fullCanvas) {
+                this.debugLog('ensure:job-full', file.name);
+                const clone = this.createDisplayCanvas(
                     embed,
                     file,
                     src,
-                    placeholder: previewClone,
-                    maxDimension: maxDim,
-                    started: true
-                };
-                void this.renderLive(obsEntry);
-                return;
+                    activeJob.fullW,
+                    activeJob.fullH,
+                    activeJob.downscaled,
+                    activeJob.hasAlpha,
+                    key,
+                    true
+                );
+                const cloneCtx = clone.getContext('2d');
+                if (cloneCtx) {
+                    cloneCtx.drawImage(activeJob.fullCanvas, 0, 0);
+                    clone.setAttribute('data-heic-painted', 'full');
+                    return;
+                }
+                clone.remove();
             }
-            previewClone.remove();
+
+            if (activeJob.previewCanvas) {
+                this.debugLog('ensure:job-prev', file.name);
+                const previewClone = this.createDisplayCanvas(
+                    embed,
+                    file,
+                    src,
+                    activeJob.previewW,
+                    activeJob.previewH,
+                    true,
+                    false,
+                    key,
+                    true
+                );
+                const previewCtx = previewClone.getContext('2d');
+                if (previewCtx) {
+                    previewCtx.drawImage(activeJob.previewCanvas, 0, 0);
+                    activeJob.targets.set(embed, {
+                        embed,
+                        placeholder: previewClone,
+                        src,
+                        mountedCanvas: previewClone,
+                        paintedFull: false
+                    });
+                    return;
+                }
+                previewClone.remove();
+            }
+
+            // Job is still reading initial bytes; join its target list so this embed immediately
+            // receives both the Exif preview AND the final canvas the millisecond they arrive.
+            this.debugLog('ensure:job-join', file.name);
+            const embedSize = readEmbedSize(embed);
+            const placeholder = embed.createEl('div', {
+                text: '',
+                cls: 'heic-own heic-placeholder'
+            });
+            stylePlaceholder(placeholder, false, embedSize);
+            window.setTimeout(() => {
+                if (placeholder.isConnected && !placeholder.textContent) {
+                    placeholder.setText('Decoding HEIC…');
+                }
+            }, 250);
+            activeJob.targets.set(embed, {
+                embed,
+                placeholder,
+                src,
+                mountedCanvas: null,
+                paintedFull: false
+            });
+            return;
         }
 
+        // 3. No active job yet: mount clean empty box (only show "Decoding HEIC…" if still waiting
+        // after 250ms so fast Exif previews appear directly with zero text flashes).
         const embedSize = readEmbedSize(embed);
-        // Start with a clean empty placeholder box; only show "Decoding HEIC…" if still waiting
-        // after 150ms so fast Exif/thmb previews appear directly with zero text flashes.
         const placeholder = embed.createEl('div', {
             text: '',
             cls: 'heic-own heic-placeholder'
@@ -1392,7 +1433,6 @@ export default class HeicViewerPlugin extends Plugin {
             file,
             src,
             placeholder,
-            maxDimension: maxDim,
             started: false
         };
 
@@ -1401,20 +1441,19 @@ export default class HeicViewerPlugin extends Plugin {
                 if (placeholder.isConnected && !placeholder.textContent) {
                     placeholder.setText('Decoding HEIC…');
                 }
-            }, 150);
+            }, 250);
         };
 
         // Synchronous first-screen fast path: if already inside/near viewport OR layout hasn't
-        // settled yet (0x0 right after mount), start head-peek + decode immediately without
-        // waiting 1-2 frames for IntersectionObserver.
+        // settled yet (0x0 right after mount), start decode immediately without waiting for IO.
         const rect = placeholder.getBoundingClientRect();
         const vh = activeWindow?.innerHeight || window.innerHeight || 900;
         const layoutPending = rect.width === 0 && rect.height === 0;
         if (layoutPending || (rect.bottom >= -1000 && rect.top <= vh + 1000)) {
             obsEntry.started = true;
+            this.debugLog('ensure:start-sync', file.name);
             armDelayedLabel();
-            void this.readBinaryPrefetched(file);
-            void this.renderLive(obsEntry);
+            void this.startOrJoinDecode(obsEntry);
             return;
         }
 
@@ -1438,15 +1477,18 @@ export default class HeicViewerPlugin extends Plugin {
                 if (ph.isConnected && !ph.textContent) {
                     ph.setText('Decoding HEIC…');
                 }
-            }, 150);
-
-            // Kick off disk read immediately (overlaps I/O with ongoing worker decoding).
-            void this.readBinaryPrefetched(item.file);
-            void this.renderLive(item);
+            }, 250);
+            this.debugLog('ensure:start-io', item.file.name);
+            void this.startOrJoinDecode(item);
         }
     }
 
-    private async readFileBinaryOnce(file: TFile): Promise<ArrayBuffer> {
+    private async readFileBinaryOnce(
+        file: TFile,
+        onHead?: (headBuf: ArrayBuffer) => void
+    ): Promise<ArrayBuffer> {
+        const HEAD_BYTES = 131072; // 128KB covers meta + Exif JPEG thumbnail at start of HEIC
+
         // 1. Desktop: direct Node fs.promises.readFile from OS page cache (zero HTTP/IPC overhead).
         if (Platform.isDesktopApp) {
             try {
@@ -1464,16 +1506,61 @@ export default class HeicViewerPlugin extends Plugin {
                 // Fall through to fetch / readBinary.
             }
         }
-        // 2. Mobile & fallback: fetch(getResourcePath) streams raw binary over local asset HTTP,
-        // bypassing Capacitor's Base64 bridge in vault.readBinary.
+
+        // 2. Mobile & fallback: single fetch(getResourcePath) streaming raw binary over local asset HTTP.
+        // When streaming with onHead, fire the 128KB Exif preview callback as soon as the first 128KB
+        // arrives — zero extra HTTP requests and instant preview even before an 8-12MB HEIC finishes reading.
         try {
             const resourceUrl = this.app.vault.getResourcePath(file);
             if (resourceUrl) {
                 const res = await fetch(resourceUrl);
                 if (res.ok) {
-                    const buf = await res.arrayBuffer();
-                    if (buf.byteLength > 0) {
-                        return buf;
+                    if (onHead && file.stat.size > 256 * 1024 && res.body && typeof res.body.getReader === 'function') {
+                        const reader = res.body.getReader();
+                        const chunks: Uint8Array[] = [];
+                        let total = 0;
+                        let headFired = false;
+                        for (;;) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            if (value && value.byteLength > 0) {
+                                chunks.push(value);
+                                total += value.byteLength;
+                                if (!headFired && total >= HEAD_BYTES) {
+                                    headFired = true;
+                                    const head = new Uint8Array(HEAD_BYTES);
+                                    let pos = 0;
+                                    for (const c of chunks) {
+                                        const take = Math.min(c.byteLength, HEAD_BYTES - pos);
+                                        head.set(c.subarray(0, take), pos);
+                                        pos += take;
+                                        if (pos >= HEAD_BYTES) break;
+                                    }
+                                    try {
+                                        onHead(head.buffer);
+                                    } catch {
+                                        // Ignore preview callback errors.
+                                    }
+                                }
+                            }
+                        }
+                        if (total > 0) {
+                            if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
+                                return chunks[0].buffer as ArrayBuffer;
+                            }
+                            const out = new Uint8Array(total);
+                            let offset = 0;
+                            for (const c of chunks) {
+                                out.set(c, offset);
+                                offset += c.byteLength;
+                            }
+                            return out.buffer;
+                        }
+                    } else {
+                        const buf = await res.arrayBuffer();
+                        if (buf.byteLength > 0) {
+                            return buf;
+                        }
                     }
                 }
             }
@@ -1483,10 +1570,13 @@ export default class HeicViewerPlugin extends Plugin {
         return await this.app.vault.readBinary(file);
     }
 
-    private async readFileBinaryFast(file: TFile): Promise<ArrayBuffer> {
+    private async readFileBinaryFast(
+        file: TFile,
+        onHead?: (headBuf: ArrayBuffer) => void
+    ): Promise<ArrayBuffer> {
         // Guard against reading a freshly pasted/uploaded/synced HEIC mid-write (which truncates
         // bottom-row tiles at the end of mdat and produces green stripes at the bottom of the image).
-        let buf = await this.readFileBinaryOnce(file);
+        let buf = await this.readFileBinaryOnce(file, onHead);
         const isFresh = Date.now() - file.stat.mtime < 5000;
         if (isFresh && (buf.byteLength < file.stat.size || !parseHeicForWebCodecs(buf))) {
             for (let attempt = 0; attempt < 3; attempt++) {
@@ -1503,75 +1593,137 @@ export default class HeicViewerPlugin extends Plugin {
         return buf;
     }
 
-    private async readFileHeadFast(file: TFile): Promise<ArrayBuffer | null> {
-        const HEAD_BYTES = 131072; // 128KB covers meta + Exif JPEG thumbnail at start of HEIC
-        if (file.stat.size <= 256 * 1024) return null;
-
-        if (Platform.isDesktopApp) {
-            try {
-                const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
-                const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
-                if (fullPath) {
-                    // eslint-disable-next-line @typescript-eslint/no-var-requires
-                    const fsPromises = (require('fs') as typeof import('fs')).promises;
-                    const fh = await fsPromises.open(fullPath, 'r');
-                    try {
-                        const len = Math.min(HEAD_BYTES, file.stat.size);
-                        const nodeBuf = Buffer.allocUnsafe(len);
-                        const { bytesRead } = await fh.read(nodeBuf, 0, len, 0);
-                        if (bytesRead > 32) {
-                            return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + bytesRead);
-                        }
-                    } finally {
-                        await fh.close();
-                    }
-                }
-            } catch {
-                return null;
-            }
-            return null;
-        }
-
-        // Mobile: try HTTP Range 206 peek so the 14KB Exif JPEG thumbnail arrives in ~5ms
-        // before the full 5-12MB HEIC finishes transferring. If local server returns 200 (no Range),
-        // cancel stream immediately and disable Range peeks for the session.
-        if (this.mobileRangeSupported === false) return null;
+    private async readFileHeadDesktop(file: TFile): Promise<ArrayBuffer | null> {
+        const HEAD_BYTES = 131072;
+        if (!Platform.isDesktopApp || file.stat.size <= 256 * 1024) return null;
         try {
-            const resourceUrl = this.app.vault.getResourcePath(file);
-            if (!resourceUrl) return null;
-            const res = await fetch(resourceUrl, { headers: { Range: `bytes=0-${HEAD_BYTES - 1}` } });
-            if (res.status === 206) {
-                this.mobileRangeSupported = true;
-                const ab = await res.arrayBuffer();
-                return ab.byteLength > 32 ? ab : null;
-            }
-            this.mobileRangeSupported = false;
+            const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+            const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+            if (!fullPath) return null;
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const fsPromises = (require('fs') as typeof import('fs')).promises;
+            const fh = await fsPromises.open(fullPath, 'r');
             try {
-                await res.body?.cancel();
-            } catch {
-                // Ignore cancel error.
+                const len = Math.min(HEAD_BYTES, file.stat.size);
+                const nodeBuf = Buffer.allocUnsafe(len);
+                const { bytesRead } = await fh.read(nodeBuf, 0, len, 0);
+                if (bytesRead > 32) {
+                    return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + bytesRead);
+                }
+            } finally {
+                await fh.close();
             }
         } catch {
-            this.mobileRangeSupported = false;
+            return null;
         }
         return null;
     }
 
-    private async paintExifPreview(
-        exif: ExifJpegPreview,
-        embed: HTMLElement,
-        placeholder: HTMLElement,
+    private readBinaryPrefetched(
         file: TFile,
-        src: string,
-        maxDimension: number,
-        cacheKey: string,
-        previewRef: { el: HTMLCanvasElement | null; fullMounted: boolean },
-        isCancelled: () => boolean
-    ): Promise<boolean> {
-        if (previewRef.fullMounted || previewRef.el || isCancelled() || !embed.isConnected) return false;
+        onHead?: (headBuf: ArrayBuffer) => void
+    ): Promise<ArrayBuffer> {
+        const key = this.cacheKey(file);
+        const existing = this.readPrefetch.get(key);
+        if (existing) return existing;
+
+        const task = this.readFileBinaryFast(file, onHead);
+        this.readPrefetch.set(key, task);
+        task.finally(() => {
+            // Keep briefly for concurrent tile/duplicate embeds, then release reference to free RAM.
+            window.setTimeout(() => {
+                if (this.readPrefetch.get(key) === task) {
+                    this.readPrefetch.delete(key);
+                }
+            }, 2000);
+        });
+        return task;
+    }
+
+    private broadcastPreview(
+        job: ActiveDecodeJob,
+        sourceCanvas: HTMLCanvasElement,
+        width: number,
+        height: number
+    ) {
+        if (job.fullCanvas || this.unloaded) return;
+        job.previewCanvas = sourceCanvas;
+        job.previewW = width;
+        job.previewH = height;
+        this.debugLog('preview-ready', `${job.file.name} targets=${job.targets.size}`);
+
+        let primaryUsed = false;
+        for (const target of job.targets.values()) {
+            if (!target.embed.isConnected || target.paintedFull || target.mountedCanvas) continue;
+            let mountEl: HTMLCanvasElement;
+            if (!primaryUsed && !sourceCanvas.isConnected) {
+                primaryUsed = true;
+                this.configureDisplayCanvas(sourceCanvas, target.embed, job.file, target.src, width, height, true, false, job.key);
+                mountEl = sourceCanvas;
+            } else {
+                const clone = this.createDisplayCanvas(target.embed, job.file, target.src, width, height, true, false, job.key, false);
+                const cloneCtx = clone.getContext('2d');
+                if (!cloneCtx) continue;
+                cloneCtx.drawImage(sourceCanvas, 0, 0);
+                mountEl = clone;
+            }
+            target.mountedCanvas = mountEl;
+            this.mountDisplayCanvas(target.embed, target.placeholder, mountEl);
+        }
+    }
+
+    private broadcastFull(
+        job: ActiveDecodeJob,
+        sourceCanvas: HTMLCanvasElement,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean
+    ) {
+        if (this.unloaded) return;
+        job.fullCanvas = sourceCanvas;
+        job.fullW = width;
+        job.fullH = height;
+        job.downscaled = downscaled;
+        job.hasAlpha = hasAlpha;
+        this.debugLog('full-ready', `${job.file.name} targets=${job.targets.size}`);
+
+        let primaryUsed = false;
+        for (const target of job.targets.values()) {
+            if (!target.embed.isConnected || target.paintedFull) continue;
+            let mountEl: HTMLCanvasElement;
+            if (!primaryUsed && !sourceCanvas.isConnected) {
+                primaryUsed = true;
+                this.configureDisplayCanvas(sourceCanvas, target.embed, job.file, target.src, width, height, downscaled, hasAlpha, job.key);
+                mountEl = sourceCanvas;
+            } else {
+                const clone = this.createDisplayCanvas(target.embed, job.file, target.src, width, height, downscaled, hasAlpha, job.key, false);
+                const cloneCtx = clone.getContext('2d');
+                if (!cloneCtx) continue;
+                cloneCtx.drawImage(sourceCanvas, 0, 0);
+                mountEl = clone;
+            }
+            mountEl.setAttribute('data-heic-painted', 'full');
+            const toReplace = target.mountedCanvas && target.mountedCanvas.isConnected
+                ? target.mountedCanvas
+                : target.placeholder;
+            this.mountDisplayCanvas(target.embed, toReplace, mountEl);
+            if (target.mountedCanvas && target.mountedCanvas.isConnected && target.mountedCanvas !== mountEl) {
+                target.mountedCanvas.remove();
+            }
+            if (target.placeholder.isConnected && target.placeholder !== mountEl) {
+                target.placeholder.remove();
+            }
+            target.mountedCanvas = mountEl;
+            target.paintedFull = true;
+        }
+    }
+
+    private async buildExifPreviewForJob(job: ActiveDecodeJob, exif: ExifJpegPreview): Promise<void> {
+        if (job.fullCanvas || job.previewCanvas || this.unloaded) return;
         const srcW = exif.displayWidth > 0 ? exif.displayWidth : exif.thumbWidth;
         const srcH = exif.displayHeight > 0 ? exif.displayHeight : exif.thumbHeight;
-        const { targetW, targetH } = computeTargetSize(srcW, srcH, maxDimension);
+        const { targetW, targetH } = computeTargetSize(srcW, srcH, INLINE_MAX_DIMENSION);
 
         const blob = new Blob([exif.jpeg], { type: 'image/jpeg' });
         let bmp: ImageBitmap | null = null;
@@ -1582,18 +1734,19 @@ export default class HeicViewerPlugin extends Plugin {
         } catch {
             bmp = null;
         }
-        if (!bmp) return false;
-
-        if (previewRef.fullMounted || previewRef.el || isCancelled() || !embed.isConnected) {
+        if (!bmp) return;
+        if (job.fullCanvas || job.previewCanvas || this.unloaded) {
             bmp.close();
-            return false;
+            return;
         }
 
-        const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, false, cacheKey, false);
+        const preview = activeDocument.createElement('canvas');
+        preview.width = targetW;
+        preview.height = targetH;
         const ctx = preview.getContext('2d');
         if (!ctx) {
             bmp.close();
-            return false;
+            return;
         }
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'medium';
@@ -1618,153 +1771,97 @@ export default class HeicViewerPlugin extends Plugin {
         }
         bmp.close();
 
-        previewRef.el = preview;
-        this.readyPreview.set(cacheKey, { canvas: preview, width: targetW, height: targetH });
-        this.mountDisplayCanvas(embed, placeholder, preview);
-        return true;
-    }
-
-    private readBinaryPrefetched(file: TFile): Promise<ArrayBuffer> {
-        const key = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
-        const existing = this.readPrefetch.get(key);
-        if (existing) return existing;
-
-        const task = this.readFileBinaryFast(file);
-        this.readPrefetch.set(key, task);
-        task.finally(() => {
-            // Keep briefly for concurrent tile/duplicate embeds, then release reference to free RAM.
-            window.setTimeout(() => {
-                if (this.readPrefetch.get(key) === task) {
-                    this.readPrefetch.delete(key);
-                }
-            }, 2000);
-        });
-        return task;
+        this.broadcastPreview(job, preview, targetW, targetH);
     }
 
     /* ---- Live zero-encode-first-paint rendering pipeline ------------------- */
 
-    private async renderLive(item: ObservedEmbed) {
-        const { embed, file, src, placeholder, maxDimension } = item;
-        const key = this.cacheKey(file, maxDimension);
+    private async startOrJoinDecode(item: ObservedEmbed) {
+        const { embed, file, src, placeholder } = item;
+        const key = this.cacheKey(file);
 
-        // If another embed of the same file already finished or is in flight, share it.
-        const cachedHit = this.findCachedEntry(file, maxDimension);
-        if (cachedHit) {
+        // Re-check cache in case another embed finished while this item was queued in IO.
+        const cached = this.cache.get(key);
+        if (cached) {
             placeholder.remove();
-            this.remember(cachedHit.key, cachedHit.entry);
-            this.showCachedImage(embed, file, cachedHit.entry, src);
+            this.remember(key, cached);
+            this.showCachedImage(embed, file, cached, src);
             return;
         }
-        const ready = this.readyCanvas.get(key);
-        if (ready) {
-            const clone = this.createDisplayCanvas(embed, file, src, ready.width, ready.height, ready.downscaled, ready.hasAlpha, key, false);
-            const cloneCtx = clone.getContext('2d');
-            if (cloneCtx) {
-                cloneCtx.drawImage(ready.canvas, 0, 0);
-                clone.setAttribute('data-heic-painted', 'full');
-                this.mountDisplayCanvas(embed, placeholder, clone);
-                return;
-            }
-        }
-        const inFlight = this.pending.get(key);
-        if (inFlight) {
-            let watchers = this.pendingEmbeds.get(key);
-            if (!watchers) {
-                watchers = new Set<HTMLElement>();
-                this.pendingEmbeds.set(key, watchers);
-            }
-            watchers.add(embed);
-            try {
-                const entry = await inFlight;
-                if (!embed.isConnected) return;
-                placeholder.remove();
-                this.showCachedImage(embed, file, entry, src);
-            } catch (err: unknown) {
-                if (err instanceof JobCancelledError) {
-                    if (embed.isConnected) {
-                        // Original starter embed was hidden/scrolled away; restart decode for this still-visible embed.
-                        void this.renderLive(item);
-                    }
-                    return;
-                }
-                this.showPlaceholderError(placeholder, src, err);
-            } finally {
-                watchers.delete(embed);
+
+        // If a job is already running for this file version, join it (instant handoff if already painted).
+        const existingJob = this.activeJobs.get(key);
+        if (existingJob) {
+            const target: LiveTarget = {
+                embed,
+                placeholder,
+                src,
+                mountedCanvas: null,
+                paintedFull: false
+            };
+            existingJob.targets.set(embed, target);
+            if (existingJob.fullCanvas) {
+                this.broadcastFull(
+                    existingJob,
+                    existingJob.fullCanvas,
+                    existingJob.fullW,
+                    existingJob.fullH,
+                    existingJob.downscaled,
+                    existingJob.hasAlpha
+                );
+            } else if (existingJob.previewCanvas) {
+                this.broadcastPreview(existingJob, existingJob.previewCanvas, existingJob.previewW, existingJob.previewH);
             }
             return;
         }
 
-        const watchers = new Set<HTMLElement>([embed]);
-        this.pendingEmbeds.set(key, watchers);
+        const targets = new Map<HTMLElement, LiveTarget>([
+            [embed, { embed, placeholder, src, mountedCanvas: null, paintedFull: false }]
+        ]);
+
         const getPriority = () => {
-            let best = viewportPriorityFor(embed);
-            for (const w of watchers) {
-                const p = viewportPriorityFor(w);
+            let best = Number.POSITIVE_INFINITY;
+            for (const t of targets.values()) {
+                const p = viewportPriorityFor(t.embed);
                 if (p < best) best = p;
             }
-            return best;
+            return Number.isFinite(best) ? best : 0;
         };
-        const isCancelled = () => {
-            // Only cancel if at least one watcher is still connected AND all connected watchers
-            // have scrolled far away (>1800px). Never abort an in-flight decode just because
-            // CodeMirror 6 (Live Preview) briefly detached an embed DOM node during layout reflow.
-            let anyConnected = false;
-            for (const w of watchers) {
-                if (w.isConnected) {
-                    anyConnected = true;
-                    if (!isElementFarOutOfView(w)) return false;
-                }
-            }
-            return anyConnected;
-        };
+        // Never cancel an already-started decode due to transient DOM detaches or tab animations:
+        // cancelling mid-decode throws away finished work, flashes a second "Decoding HEIC…" box,
+        // and triggers a duplicate decode. Only abort on plugin unload.
+        const isCancelled = () => this.unloaded;
+        const maxDimension = INLINE_MAX_DIMENSION;
+        const fileKey = key;
 
-        const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
-        const previewRef: { el: HTMLCanvasElement | null; fullMounted: boolean } = { el: null, fullMounted: false };
-
-        const mountFinalCanvas = (
-            finalCanvas: HTMLCanvasElement,
-            width: number,
-            height: number,
-            downscaled: boolean,
-            hasAlpha: boolean
-        ) => {
-            previewRef.fullMounted = true;
-            this.readyCanvas.set(key, { canvas: finalCanvas, width, height, downscaled, hasAlpha });
-            const targetToReplace = previewRef.el && previewRef.el.isConnected ? previewRef.el : placeholder;
-            this.mountDisplayCanvas(embed, targetToReplace, finalCanvas);
-            if (previewRef.el && previewRef.el.isConnected && previewRef.el !== finalCanvas) {
-                previewRef.el.remove();
+        let job!: ActiveDecodeJob;
+        let exifStarted = false;
+        const triggerExifFrom = (buf: ArrayBuffer) => {
+            if (exifStarted || job.fullCanvas || job.previewCanvas || this.unloaded) return;
+            const exif = extractExifJpegThumbnail(buf);
+            if (exif) {
+                exifStarted = true;
+                void this.buildExifPreviewForJob(job, exif);
             }
-            previewRef.el = null;
         };
 
         const task = (async (): Promise<DecodedEntry> => {
-            // Instant head-only 128KB peek: displays the embedded ~15KB Exif JPEG thumbnail in ~5-15ms
-            // while the full 5-12MB HEIC is still being read and decoded in parallel.
-            const fullReadPromise = this.readBinaryPrefetched(file);
-            void this.readFileHeadFast(file).then(headBuf => {
-                if (!headBuf || previewRef.fullMounted || previewRef.el || isCancelled()) return;
-                const exif = extractExifJpegThumbnail(headBuf);
-                if (exif) {
-                    void this.paintExifPreview(exif, embed, placeholder, file, src, maxDimension, key, previewRef, isCancelled);
-                }
-            }).catch(() => {});
+            // Single streaming read on mobile fires triggerExifFrom as soon as the first 128KB arrives;
+            // on desktop, parallel 128KB fs.open peek triggers Exif preview in ~1ms.
+            const fullReadPromise = this.readBinaryPrefetched(file, triggerExifFrom);
+            if (Platform.isDesktopApp) {
+                void this.readFileHeadDesktop(file).then(headBuf => {
+                    if (headBuf) triggerExifFrom(headBuf);
+                }).catch(() => {});
+            }
 
             const buffer = await fullReadPromise;
             if (isCancelled()) throw new JobCancelledError();
 
-            // If head-peek wasn't used (e.g. mobile server without HTTP Range 206), still paint the ~3ms
-            // Exif JPEG preview immediately from the loaded buffer before HEVC decoding begins.
-            if (!previewRef.el && !previewRef.fullMounted) {
-                const exif = extractExifJpegThumbnail(buffer);
-                if (exif) {
-                    void this.paintExifPreview(exif, embed, placeholder, file, src, maxDimension, key, previewRef, isCancelled);
-                }
-            }
+            // Fallback Exif preview if file was <=256KB or stream callback didn't run.
+            triggerExifFrom(buffer);
 
             // Parse container once in pure JS (<1ms): serves both WebCodecs capability pre-check
-            // (so Windows Electron without HEVC WebCodecs skips worker buffer copy in 0ms)
             // AND fast-path tiling metadata (skipping the serial WASM inspect round-trip!).
             const parsed = parseHeicForWebCodecs(buffer);
             const webCodecsSupported = parsed !== null
@@ -1775,9 +1872,8 @@ export default class HeicViewerPlugin extends Plugin {
             const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
             const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
 
-            // On mobile Android WebView, drawing hardware VideoFrames directly onto a detached main-thread
-            // GPU <canvas> avoids the 11MB buffer copy and Worker OffscreenCanvas GPU->CPU readback.
-            // On desktop, keep WebCodecs in the worker when supported.
+            // On mobile Android WebView, GPU-direct WebGL2 + main-thread <canvas> avoids the 11MB buffer
+            // copy and Worker OffscreenCanvas readback. On desktop, keep WebCodecs in the worker.
             const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
 
             // Fast path 0a: Desktop WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
@@ -1788,38 +1884,33 @@ export default class HeicViewerPlugin extends Plugin {
                     throw new JobCancelledError();
                 }
                 if (hwRes) {
-                    const hwCanvas = this.createDisplayCanvas(
-                        embed,
-                        file,
-                        src,
-                        hwRes.width,
-                        hwRes.height,
-                        hwRes.downscaled,
-                        false,
-                        key,
-                        false
-                    );
+                    const hwCanvas = activeDocument.createElement('canvas');
+                    hwCanvas.width = hwRes.width;
+                    hwCanvas.height = hwRes.height;
                     const hwCtx = get2DContext(hwCanvas, hwRes.colorSpace);
                     if (hwCtx) {
                         hwCtx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
-                        hwCanvas.setAttribute('data-heic-painted', 'full');
-                        mountFinalCanvas(hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
+                        this.broadcastFull(job, hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
                         return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false);
                     }
                     hwRes.bitmap.close();
                 }
             }
 
-            // Fast path 0b: GPU-direct main-thread WebCodecs hardware decoder (default on mobile, fallback on desktop).
+            // Fast path 0b: GPU-direct WebCodecs hardware decoder with WebGL2 tile compositor (default on mobile).
             if (webCodecsSupported && parsed && !useWebCodecsWorker) {
                 const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
-                const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
+                const hwCanvas = activeDocument.createElement('canvas');
+                hwCanvas.width = targetW;
+                hwCanvas.height = targetH;
                 const hwCtx = get2DContext(hwCanvas, colorSpace);
                 if (hwCtx) {
-                    // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't already mount).
-                    if (parsed.isGrid && parsed.thumbnail && !previewRef.el) {
-                        const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, false, key, false);
+                    // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't run).
+                    if (parsed.isGrid && parsed.thumbnail && !job.previewCanvas && !exifStarted) {
+                        const preview = activeDocument.createElement('canvas');
+                        preview.width = targetW;
+                        preview.height = targetH;
                         const previewCtx = get2DContext(preview, colorSpace);
                         if (previewCtx) {
                             void this.webCodecs.decodeThumbnailToCanvas(
@@ -1828,12 +1919,10 @@ export default class HeicViewerPlugin extends Plugin {
                                 previewCtx,
                                 targetW,
                                 targetH,
-                                () => previewRef.fullMounted || previewRef.el !== null || isCancelled()
+                                () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
                             ).then(ok => {
-                                if (ok && !previewRef.fullMounted && !previewRef.el && !isCancelled() && embed.isConnected) {
-                                    previewRef.el = preview;
-                                    this.readyPreview.set(key, { canvas: preview, width: targetW, height: targetH });
-                                    this.mountDisplayCanvas(embed, placeholder, preview);
+                                if (ok && !job.fullCanvas && !job.previewCanvas && !isCancelled()) {
+                                    this.broadcastPreview(job, preview, targetW, targetH);
                                 }
                             }).catch(() => {});
                         }
@@ -1848,12 +1937,9 @@ export default class HeicViewerPlugin extends Plugin {
                             targetH,
                             isCancelled
                         );
-                        if (isCancelled()) {
-                            throw new JobCancelledError();
-                        }
+                        if (isCancelled()) throw new JobCancelledError();
                         if (hwOk) {
-                            hwCanvas.setAttribute('data-heic-painted', 'full');
-                            mountFinalCanvas(hwCanvas, targetW, targetH, downscaled, false);
+                            this.broadcastFull(job, hwCanvas, targetW, targetH, downscaled, false);
                             return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
                         }
                     } catch (err) {
@@ -1863,15 +1949,14 @@ export default class HeicViewerPlugin extends Plugin {
                 }
             }
 
-            // Fast metadata path: for unrotated opaque HEVC grid photos at normal embed sizes (>=512px),
-            // reuse the <1ms pure-JS container parse directly to skip the serial WASM inspect round-trip.
+            // Fast metadata path: for unrotated opaque HEVC grid photos, reuse the <1ms pure-JS container
+            // parse directly to skip the serial WASM inspect round-trip.
             let info: InspectResult;
             if (
                 parsed &&
                 parsed.isGrid &&
                 parsed.rotationCCW === 0 &&
-                parsed.mirrorAxis === null &&
-                maxDimension >= 512
+                parsed.mirrorAxis === null
             ) {
                 info = {
                     width: parsed.rawWidth,
@@ -1897,28 +1982,20 @@ export default class HeicViewerPlugin extends Plugin {
 
             const { targetW, targetH, downscaled } = computeTargetSize(info.width, info.height, maxDimension);
 
-            // Fast path A: small embed size can be satisfied directly by embedded thumbnail (~10ms!).
-            if (
-                info.hasThumbnail &&
-                Math.max(info.thumbW, info.thumbH) >= Math.max(targetW, targetH) * 0.85
-            ) {
-                const thumbOut = await this.pool.decodeThumbnail(fileKey, buffer, maxDimension, getPriority, isCancelled);
-                previewRef.fullMounted = true;
-                if (previewRef.el && previewRef.el.isConnected) previewRef.el.remove();
-                return await this.presentOutputOnCanvas(embed, placeholder, file, src, thumbOut, true, info.hasAlpha, key);
-            }
-
             // Prepare detached <canvas> so all rows/tiles finish before mounting (whole image appears at once).
-            const canvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, info.hasAlpha, key, false);
+            const canvas = activeDocument.createElement('canvas');
+            canvas.width = targetW;
+            canvas.height = targetH;
             const ctx = get2DContext(canvas, colorSpace);
             if (!ctx) throw new Error('no 2d canvas context');
 
             // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
             let tiledSuccess = false;
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
-                // Progressive ~20ms HEVC thumbnail preview on desktop WASM (only if Exif JPEG preview didn't already mount).
-                if (info.hasThumbnail && !previewRef.el) {
-                    const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, info.hasAlpha, key, false);
+                if (info.hasThumbnail && !job.previewCanvas && !exifStarted) {
+                    const preview = activeDocument.createElement('canvas');
+                    preview.width = targetW;
+                    preview.height = targetH;
                     const previewCtx = get2DContext(preview, colorSpace);
                     if (previewCtx) {
                         void this.pool.decodeThumbnail(
@@ -1926,16 +2003,14 @@ export default class HeicViewerPlugin extends Plugin {
                             buffer,
                             Math.min(512, maxDimension),
                             () => getPriority() - 500,
-                            () => previewRef.fullMounted || previewRef.el !== null || isCancelled()
+                            () => Boolean(job.fullCanvas || job.previewCanvas || isCancelled())
                         ).then(thumbOut => {
-                            if (previewRef.fullMounted || previewRef.el || isCancelled() || !embed.isConnected) {
+                            if (job.fullCanvas || job.previewCanvas || isCancelled()) {
                                 thumbOut.bitmap?.close();
                                 return;
                             }
                             this.drawOutputToCanvas(previewCtx, thumbOut, targetW, targetH);
-                            previewRef.el = preview;
-                            this.readyPreview.set(key, { canvas: preview, width: targetW, height: targetH });
-                            this.mountDisplayCanvas(embed, placeholder, preview);
+                            this.broadcastPreview(job, preview, targetW, targetH);
                         }).catch(() => {});
                     }
                 }
@@ -1958,8 +2033,7 @@ export default class HeicViewerPlugin extends Plugin {
                         hdrTransfer,
                         colorSpace
                     );
-                    canvas.setAttribute('data-heic-painted', 'full');
-                    mountFinalCanvas(canvas, targetW, targetH, downscaled, info.hasAlpha);
+                    this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
                     tiledSuccess = true;
                 } catch (err) {
                     if (err instanceof JobCancelledError) throw err;
@@ -1979,40 +2053,65 @@ export default class HeicViewerPlugin extends Plugin {
                     hdrTransfer,
                     colorSpace
                 );
+                if (out.kind === 'blob' && out.blob) {
+                    const entry: DecodedEntry = {
+                        url: URL.createObjectURL(out.blob),
+                        width: out.width,
+                        height: out.height,
+                        downscaled,
+                        hasAlpha: info.hasAlpha,
+                        inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height)
+                    };
+                    this.remember(key, entry);
+                    for (const t of job.targets.values()) {
+                        if (!t.embed.isConnected) continue;
+                        if (t.mountedCanvas?.isConnected) t.mountedCanvas.remove();
+                        if (t.placeholder.isConnected) t.placeholder.remove();
+                        this.showCachedImage(t.embed, file, entry, t.src);
+                    }
+                    return entry;
+                }
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
-                canvas.setAttribute('data-heic-painted', 'full');
-                mountFinalCanvas(canvas, targetW, targetH, downscaled, info.hasAlpha);
+                this.broadcastFull(job, canvas, targetW, targetH, downscaled, info.hasAlpha);
             }
 
             // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
-            const entry = await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha);
-            return entry;
+            return await this.finalizeCanvasToCache(canvas, key, targetW, targetH, downscaled, info.hasAlpha);
         })();
 
-        this.pending.set(key, task);
+        job = {
+            key,
+            file,
+            targets,
+            previewCanvas: null,
+            previewW: 0,
+            previewH: 0,
+            fullCanvas: null,
+            fullW: 0,
+            fullH: 0,
+            downscaled: false,
+            hasAlpha: false,
+            promise: task
+        };
+        this.activeJobs.set(key, job);
         task.finally(() => {
-            previewRef.fullMounted = true;
-            this.readyPreview.delete(key);
-            this.pending.delete(key);
-            this.pendingEmbeds.delete(key);
+            if (this.activeJobs.get(key) === job) {
+                this.activeJobs.delete(key);
+            }
         });
 
         try {
             await task;
         } catch (err: unknown) {
-            if (err instanceof JobCancelledError) {
-                // Scrolled far away before decode ran; re-arm observer so scrolling back loads it.
-                const staleCanvas = embed.querySelector('canvas.heic-image');
-                if (staleCanvas) staleCanvas.remove();
-                if (embed.isConnected) {
-                    if (!placeholder.isConnected) embed.appendChild(placeholder);
-                    placeholder.setText('Scroll to load HEIC…');
-                    item.started = false;
-                    this.intersectionObserver?.observe(placeholder);
+            if (err instanceof JobCancelledError) return;
+            for (const t of job.targets.values()) {
+                if (t.embed.isConnected && !t.paintedFull) {
+                    const el = t.mountedCanvas && t.mountedCanvas.isConnected ? t.mountedCanvas : t.placeholder;
+                    if (el.tagName === 'DIV') {
+                        this.showPlaceholderError(el, t.src, err);
+                    }
                 }
-                return;
             }
-            this.showPlaceholderError(placeholder, src, err);
         }
     }
 
@@ -2039,40 +2138,6 @@ export default class HeicViewerPlugin extends Plugin {
                 ctx.drawImage(tmp, 0, 0, targetW, targetH);
             }
         }
-    }
-
-    private async presentOutputOnCanvas(
-        embed: HTMLElement,
-        placeholder: HTMLElement,
-        file: TFile,
-        src: string,
-        out: DecodedOutput,
-        downscaled: boolean,
-        hasAlpha: boolean,
-        cacheKey: string
-    ): Promise<DecodedEntry> {
-        if (out.kind === 'blob' && out.blob) {
-            const entry: DecodedEntry = {
-                url: URL.createObjectURL(out.blob),
-                width: out.width,
-                height: out.height,
-                downscaled,
-                hasAlpha,
-                inlineBytes: estimateCachedEntryBytes(out.blob.size, out.width, out.height)
-            };
-            this.remember(cacheKey, entry);
-            if (placeholder.isConnected) placeholder.remove();
-            this.showCachedImage(embed, file, entry, src);
-            return entry;
-        }
-
-        const canvas = this.createDisplayCanvas(embed, file, src, out.width, out.height, downscaled, hasAlpha, cacheKey);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) throw new Error('no 2d canvas context');
-        this.drawOutputToCanvas(ctx, out, out.width, out.height);
-        canvas.setAttribute('data-heic-painted', 'full');
-        if (placeholder.isConnected) placeholder.remove();
-        return await this.finalizeCanvasToCache(canvas, cacheKey, out.width, out.height, downscaled, hasAlpha);
     }
 
     private async encodeCanvasOffMainThread(canvas: HTMLCanvasElement, hasAlpha: boolean): Promise<Blob> {
@@ -2108,15 +2173,62 @@ export default class HeicViewerPlugin extends Plugin {
                             inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
                         };
                         this.remember(cacheKey, entry);
-                        this.readyCanvas.delete(cacheKey);
                         resolve(entry);
                     })
                     .catch(err => {
-                        this.readyCanvas.delete(cacheKey);
                         reject(err instanceof Error ? err : new Error(String(err)));
                     });
             }, 250);
         });
+    }
+
+    private configureDisplayCanvas(
+        canvas: HTMLCanvasElement,
+        embed: HTMLElement,
+        file: TFile,
+        src: string,
+        width: number,
+        height: number,
+        downscaled: boolean,
+        hasAlpha: boolean,
+        cacheKey: string
+    ) {
+        canvas.addClass('heic-own');
+        canvas.addClass('heic-image');
+        canvas.setAttribute('aria-label', src);
+        canvas.setCssStyles({
+            maxWidth: '100%',
+            height: 'auto',
+            aspectRatio: `${width} / ${height}`,
+            display: 'block',
+            borderRadius: 'var(--radius-m)',
+            cursor: 'zoom-in'
+        });
+
+        this.applySize(embed, canvas);
+        setInvert(canvas, this.settings.invertColors);
+
+        if (!canvas.getAttribute('data-heic-lightbox-bound')) {
+            canvas.setAttribute('data-heic-lightbox-bound', '1');
+            this.bindLightboxTrigger(canvas, async () => {
+                const cached = this.cache.get(cacheKey);
+                if (cached) {
+                    this.openLightboxForEntry(file, cached);
+                    return;
+                }
+                const blob = await canvasToBlob(canvas, hasAlpha);
+                const entry: DecodedEntry = {
+                    url: URL.createObjectURL(blob),
+                    width,
+                    height,
+                    downscaled,
+                    hasAlpha,
+                    inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
+                };
+                this.remember(cacheKey, entry);
+                this.openLightboxForEntry(file, entry);
+            });
+        }
     }
 
     private mountDisplayCanvas(embed: HTMLElement, placeholder: HTMLElement, canvas: HTMLCanvasElement) {
