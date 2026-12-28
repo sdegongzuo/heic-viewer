@@ -1765,16 +1765,29 @@ class HeicLightbox {
     private buildControls() {
         const bar = this.root.createEl('div', { cls: 'heic-lightbox-controls' });
         const isMobile = Platform.isMobile || activeDocument.body.classList.contains('is-mobile');
-        bar.setCssStyles({
-            position: 'absolute',
-            top: isMobile
-                ? 'calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 36px) + 12px)'
-                : 'calc(env(safe-area-inset-top, 0px) + 12px)',
-            right: '12px',
-            display: 'flex',
-            gap: '8px',
-            zIndex: '1'
-        });
+        if (isMobile) {
+            // Obsidian Mobile renders its top header icons natively above the WebView.
+            // Position our toolbar cleanly below that native top bar and centered horizontally
+            // so it never overlaps Obsidian's top-left/top-right icons or bottom floating buttons.
+            bar.setCssStyles({
+                position: 'absolute',
+                top: 'calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 64px)',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                display: 'flex',
+                gap: '10px',
+                zIndex: '1'
+            });
+        } else {
+            bar.setCssStyles({
+                position: 'absolute',
+                top: 'calc(env(safe-area-inset-top, 0px) + 12px)',
+                right: '12px',
+                display: 'flex',
+                gap: '8px',
+                zIndex: '1'
+            });
+        }
         bar.addEventListener('pointerdown', event => event.stopPropagation());
 
         this.button(bar, 'contrast', 'Invert image colors', () => {

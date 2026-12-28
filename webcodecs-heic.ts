@@ -575,22 +575,27 @@ function extractTileData(bytes: Uint8Array, idatOffset: number, loc: HeicTileLoc
 
 /**
  * Applies HEIF irot (counter-clockwise) + imir transform to a 2D canvas context
- * so drawing in pre-transform [0..rawW, 0..rawH] coordinates lands in the final
- * [0..targetW, 0..targetH] display canvas without an intermediate canvas.
+ * in integer destination pixel space [0..postRotW, 0..postRotH].
  *
- * Per ISO/IEC 23008-12: irot is applied before imir when both are present.
+ * Scaling is performed per-tile using integer Math.floor/Math.ceil destination rectangles
+ * (instead of fractional ctx.scale) to completely eliminate sub-pixel anti-aliasing seams
+ * between adjacent grid tiles.
  */
 function applyHeifTransform(
     ctx: CanvasRenderingContext2D,
     rotationCCW: 0 | 90 | 180 | 270,
     mirrorAxis: null | 0 | 1,
-    rawW: number,
-    rawH: number,
     targetW: number,
     targetH: number
-) {
-    // Move origin to center of destination canvas, apply mirror (post-rotation) & CCW rotation,
-    // then scale from pre-transform rawW x rawH into display dimensions.
+): { postRotW: number; postRotH: number } {
+    const swap = rotationCCW === 90 || rotationCCW === 270;
+    const postRotW = swap ? targetH : targetW;
+    const postRotH = swap ? targetW : targetH;
+
+    if (rotationCCW === 0 && mirrorAxis === null) {
+        return { postRotW, postRotH };
+    }
+
     ctx.translate(targetW / 2, targetH / 2);
 
     if (mirrorAxis === 0) {
@@ -606,11 +611,8 @@ function applyHeifTransform(
         ctx.rotate((-rotationCCW * Math.PI) / 180);
     }
 
-    const swap = rotationCCW === 90 || rotationCCW === 270;
-    const postRotW = swap ? targetH : targetW;
-    const postRotH = swap ? targetW : targetH;
-    ctx.scale(postRotW / rawW, postRotH / rawH);
-    ctx.translate(-rawW / 2, -rawH / 2);
+    ctx.translate(-postRotW / 2, -postRotH / 2);
+    return { postRotW, postRotH };
 }
 
 export class WebCodecsHeicDecoder {
@@ -720,15 +722,15 @@ export class WebCodecsHeicDecoder {
         ctx.save();
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'medium';
-        applyHeifTransform(
+        const { postRotW, postRotH } = applyHeifTransform(
             ctx,
             parsed.rotationCCW,
             parsed.mirrorAxis,
-            parsed.rawWidth,
-            parsed.rawHeight,
             targetW,
             targetH
         );
+        const scaleX = postRotW / parsed.rawWidth;
+        const scaleY = postRotH / parsed.rawHeight;
 
         try {
             decoder = new ctors.VideoDecoder({
@@ -743,16 +745,25 @@ export class WebCodecsHeicDecoder {
                             const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
                             const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
                             if (validW > 0 && validH > 0) {
+                                // Snap destination rects to integer pixels so adjacent tiles never leave sub-pixel seams.
+                                const dx0 = Math.floor(srcX0 * scaleX);
+                                const dy0 = Math.floor(srcY0 * scaleY);
+                                const dx1 = tx === parsed.cols - 1
+                                    ? postRotW
+                                    : Math.ceil((srcX0 + validW) * scaleX);
+                                const dy1 = ty === parsed.rows - 1
+                                    ? postRotH
+                                    : Math.ceil((srcY0 + validH) * scaleY);
                                 ctx.drawImage(
                                     frame as unknown as CanvasImageSource,
                                     0,
                                     0,
                                     validW,
                                     validH,
-                                    srcX0,
-                                    srcY0,
-                                    validW,
-                                    validH
+                                    dx0,
+                                    dy0,
+                                    Math.max(1, dx1 - dx0),
+                                    Math.max(1, dy1 - dy0)
                                 );
                             }
                             decodedFrames++;
