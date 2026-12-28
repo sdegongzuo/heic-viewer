@@ -36,6 +36,7 @@ jobs:
             emscripten/emsdk:3.1.74 \
             bash -euo pipefail -c '
               apt-get update -qq && apt-get install -y -qq autoconf automake libtool pkg-config cmake ninja-build git >/dev/null
+              npm install -g typescript >/dev/null
 
               export EMCC_CFLAGS="-O3 -msimd128"
 
