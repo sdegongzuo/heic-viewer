@@ -1,5 +1,6 @@
 import { App, Plugin, PluginSettingTab, Setting, TFile, setIcon } from 'obsidian';
-import { HeifDecoder, HeifImage } from 'libheif-js';
+
+declare const __HEIC_WORKER_CODE__: string;
 
 /* ========================================================================== *
  *  Settings                                                                  *
@@ -19,6 +20,10 @@ const DEFAULT_SETTINGS: HeicViewerSettings = {
     customBackgroundColor: '#161616'
 };
 
+// Max longest-edge pixels for inline note/card embeds. Full resolution is
+// loaded on demand when the user opens the fullscreen lightbox.
+const INLINE_MAX_DIMENSION = 1600;
+
 function backgroundColorFor(mode: BackgroundMode, custom: string): string {
     switch (mode) {
         case 'black': return '#000000';
@@ -28,10 +33,6 @@ function backgroundColorFor(mode: BackgroundMode, custom: string): string {
     }
 }
 
-// Gives an element a deliberate background behind image transparency.
-// Applied two ways: inline (works without styles.css) and via the .heic-bg
-// class, whose !important is the only thing that can beat themes that set
-// !important backgrounds on embeds -- inline styles can't override those.
 function setBackground(el: HTMLElement, mode: BackgroundMode, custom: string) {
     const color = backgroundColorFor(mode, custom);
     el.classList.add('heic-bg');
@@ -39,15 +40,10 @@ function setBackground(el: HTMLElement, mode: BackgroundMode, custom: string) {
     el.setCssStyles({ background: color, border: 'none', boxShadow: 'none' });
 }
 
-// Applies the invert filter inline rather than via a stylesheet class, so it
-// works even if styles.css is missing on a device -- the failure mode that
-// silently disabled it for users whose install lacked the stylesheet.
 function setInvert(img: HTMLElement, invert: boolean) {
     img.setCssStyles({ filter: invert ? 'invert(1) hue-rotate(180deg)' : '' });
 }
 
-// Styles a status placeholder (loading, converting, or error) inline so it
-// stays legible without styles.css.
 function stylePlaceholder(el: HTMLElement, isError = false) {
     el.setCssStyles({
         padding: '2em',
@@ -60,14 +56,6 @@ function stylePlaceholder(el: HTMLElement, isError = false) {
     });
 }
 
-// Reads the size from Obsidian's ![[file.heic|300]] or |300x200 syntax.
-//
-// Obsidian documents this for images it renders itself, but HEIC files hit
-// the "unsupported file type" path, and it isn't documented where (or
-// whether) the size lands on that element. So every plausible location is
-// checked rather than betting on one: the width/height attributes Obsidian
-// sets for normal images, then the alt attribute, then src -- both of which
-// can carry the raw "name|300" text depending on the render path.
 function readEmbedSize(embed: HTMLElement): { width?: number; height?: number } {
     const widthAttr = Number(embed.getAttribute('width'));
     const heightAttr = Number(embed.getAttribute('height'));
@@ -78,8 +66,6 @@ function readEmbedSize(embed: HTMLElement): { width?: number; height?: number } 
         };
     }
 
-    // Fall back to parsing a trailing "|300" or "|300x200" out of the text
-    // attributes. Obsidian may also render the separator as " > ".
     for (const attr of ['alt', 'src']) {
         const value = embed.getAttribute(attr);
         if (!value) continue;
@@ -96,38 +82,222 @@ function readEmbedSize(embed: HTMLElement): { width?: number; height?: number } 
 }
 
 /* ========================================================================== *
- *  HEIC decoding                                                             *
+ *  WebAssembly Worker Pool (non-blocking parallel HEIC decoding)             *
  * ========================================================================== */
 
-// Decodes HEIC/HEIF bytes into a PNG blob, preserving the alpha channel.
-async function decodeHeicToPngBlob(buffer: ArrayBuffer): Promise<Blob> {
-    const images = new HeifDecoder().decode(buffer);
-    if (!images || images.length === 0) throw new Error('no image found in file');
+interface WorkerSuccessBlob {
+    id: number;
+    ok: true;
+    kind: 'blob';
+    blob: Blob;
+    width: number;
+    height: number;
+    downscaled: boolean;
+}
 
-    const image: HeifImage = images[0];
-    const width = image.get_width();
-    const height = image.get_height();
+interface WorkerSuccessRgba {
+    id: number;
+    ok: true;
+    kind: 'rgba';
+    rgba: ArrayBuffer;
+    width: number;
+    height: number;
+    downscaled: boolean;
+}
 
-    const imageData: ImageData = await new Promise((resolve, reject) => {
-        image.display(new ImageData(width, height), (result: ImageData | null) => {
-            if (!result) return reject(new Error('decode failed'));
-            resolve(result);
+interface WorkerFailure {
+    id: number;
+    ok: false;
+    error: string;
+}
+
+type WorkerResponse = WorkerSuccessBlob | WorkerSuccessRgba | WorkerFailure;
+
+interface DecodedEntry {
+    url: string;
+    downscaled: boolean;
+    fullUrl?: string;
+}
+
+interface QueuedJob {
+    buffer: ArrayBuffer;
+    maxDimension: number;
+    resolve: (result: { blob: Blob; downscaled: boolean }) => void;
+    reject: (err: Error) => void;
+}
+
+interface WorkerSlot {
+    worker: Worker;
+    busy: boolean;
+    currentJob: QueuedJob | null;
+}
+
+async function encodeRgbaOnMainThread(
+    rgbaBuffer: ArrayBuffer,
+    srcW: number,
+    srcH: number,
+    maxDimension: number
+): Promise<{ blob: Blob; downscaled: boolean }> {
+    let targetW = srcW;
+    let targetH = srcH;
+    if (maxDimension > 0 && Math.max(srcW, srcH) > maxDimension) {
+        const ratio = maxDimension / Math.max(srcW, srcH);
+        targetW = Math.max(1, Math.round(srcW * ratio));
+        targetH = Math.max(1, Math.round(srcH * ratio));
+    }
+    const downscaled = targetW !== srcW || targetH !== srcH;
+
+    const srcCanvas = activeDocument.createElement('canvas');
+    srcCanvas.width = srcW;
+    srcCanvas.height = srcH;
+    const srcCtx = srcCanvas.getContext('2d');
+    if (!srcCtx) throw new Error('no canvas context');
+    srcCtx.putImageData(new ImageData(new Uint8ClampedArray(rgbaBuffer), srcW, srcH), 0, 0);
+
+    let outCanvas = srcCanvas;
+    if (downscaled) {
+        outCanvas = activeDocument.createElement('canvas');
+        outCanvas.width = targetW;
+        outCanvas.height = targetH;
+        const outCtx = outCanvas.getContext('2d');
+        if (!outCtx) throw new Error('no canvas context');
+        outCtx.imageSmoothingEnabled = true;
+        outCtx.imageSmoothingQuality = 'high';
+        outCtx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+    }
+
+    const webp = await new Promise<Blob | null>(resolve => {
+        outCanvas.toBlob(blob => resolve(blob), 'image/webp', 0.88);
+    });
+    if (webp && webp.size > 0) {
+        return { blob: webp, downscaled };
+    }
+
+    const png = await new Promise<Blob | null>(resolve => {
+        outCanvas.toBlob(blob => resolve(blob), 'image/png');
+    });
+    if (!png) throw new Error('image encoding failed');
+    return { blob: png, downscaled };
+}
+
+class HeicWorkerPool {
+    private workerUrl: string | null = null;
+    private slots: WorkerSlot[] = [];
+    private queue: QueuedJob[] = [];
+    private nextId = 1;
+    private readonly maxWorkers: number;
+
+    constructor() {
+        const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+            ? navigator.hardwareConcurrency
+            : 2;
+        this.maxWorkers = Math.max(1, Math.min(cores, 3));
+    }
+
+    decode(buffer: ArrayBuffer, maxDimension: number): Promise<{ blob: Blob; downscaled: boolean }> {
+        return new Promise((resolve, reject) => {
+            this.queue.push({ buffer, maxDimension, resolve, reject });
+            this.pump();
         });
-    });
+    }
 
-    const canvas = activeDocument.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('no canvas context');
-    ctx.putImageData(imageData, 0, 0);
+    dispose() {
+        for (const slot of this.slots) {
+            slot.worker.terminate();
+            if (slot.currentJob) {
+                slot.currentJob.reject(new Error('plugin unloaded'));
+                slot.currentJob = null;
+            }
+        }
+        this.slots = [];
+        for (const job of this.queue) {
+            job.reject(new Error('plugin unloaded'));
+        }
+        this.queue = [];
+        if (this.workerUrl) {
+            URL.revokeObjectURL(this.workerUrl);
+            this.workerUrl = null;
+        }
+    }
 
-    return new Promise((resolve, reject) => {
-        canvas.toBlob(blob => {
-            if (!blob) return reject(new Error('PNG encoding failed'));
-            resolve(blob);
-        }, 'image/png');
-    });
+    private ensureWorkerUrl(): string {
+        if (!this.workerUrl) {
+            const blob = new Blob([__HEIC_WORKER_CODE__], { type: 'application/javascript' });
+            this.workerUrl = URL.createObjectURL(blob);
+        }
+        return this.workerUrl;
+    }
+
+    private createSlot(): WorkerSlot {
+        const worker = new Worker(this.ensureWorkerUrl());
+        const slot: WorkerSlot = { worker, busy: false, currentJob: null };
+
+        worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
+            const job = slot.currentJob;
+            slot.currentJob = null;
+            slot.busy = false;
+            this.pump();
+
+            if (!job) return;
+            const res = event.data;
+            if (!res.ok) {
+                job.reject(new Error(res.error));
+                return;
+            }
+
+            if (res.kind === 'blob') {
+                job.resolve({ blob: res.blob, downscaled: res.downscaled });
+            } else {
+                encodeRgbaOnMainThread(res.rgba, res.width, res.height, job.maxDimension)
+                    .then(job.resolve)
+                    .catch(err => job.reject(err instanceof Error ? err : new Error(String(err))));
+            }
+        });
+
+        worker.addEventListener('error', event => {
+            const job = slot.currentJob;
+            slot.currentJob = null;
+            slot.busy = false;
+            this.slots = this.slots.filter(s => s !== slot);
+            worker.terminate();
+            if (job) {
+                job.reject(new Error(event.message || 'HEIC worker error'));
+            }
+            this.pump();
+        });
+
+        this.slots.push(slot);
+        return slot;
+    }
+
+    private pump() {
+        while (this.queue.length > 0) {
+            let slot = this.slots.find(s => !s.busy);
+            if (!slot && this.slots.length < this.maxWorkers) {
+                try {
+                    slot = this.createSlot();
+                } catch (err) {
+                    const job = this.queue.shift();
+                    if (job) {
+                        job.reject(err instanceof Error ? err : new Error(String(err)));
+                    }
+                    return;
+                }
+            }
+            if (!slot) return;
+
+            const job = this.queue.shift();
+            if (!job) return;
+
+            slot.busy = true;
+            slot.currentJob = job;
+            const id = this.nextId++;
+            slot.worker.postMessage(
+                { id, buffer: job.buffer, maxDimension: job.maxDimension },
+                [job.buffer]
+            );
+        }
+    }
 }
 
 /* ========================================================================== *
@@ -137,22 +307,30 @@ async function decodeHeicToPngBlob(buffer: ArrayBuffer): Promise<Blob> {
 export default class HeicViewerPlugin extends Plugin {
     settings!: HeicViewerSettings;
 
-    // Converted images (vault path -> blob URL), least-recently-used eviction.
-    private cache = new Map<string, string>();
+    private pool!: HeicWorkerPool;
+    private cache = new Map<string, DecodedEntry>();
     private cacheOrder: string[] = [];
-    private readonly CACHE_LIMIT = 30;
+    private pending = new Map<string, Promise<DecodedEntry>>();
+    private pendingFull = new Map<string, Promise<string>>();
+    private readonly CACHE_LIMIT = 40;
 
     async onload() {
         await this.loadSettings();
+        this.pool = new HeicWorkerPool();
         this.addSettingTab(new HeicSettingTab(this.app, this));
         this.registerInterval(window.setInterval(() => this.scan(), 300));
-
     }
 
     onunload() {
-        this.cache.forEach(url => URL.revokeObjectURL(url));
+        this.pool?.dispose();
+        this.cache.forEach(entry => {
+            URL.revokeObjectURL(entry.url);
+            if (entry.fullUrl) URL.revokeObjectURL(entry.fullUrl);
+        });
         this.cache.clear();
         this.cacheOrder = [];
+        this.pending.clear();
+        this.pendingFull.clear();
     }
 
     async loadSettings() {
@@ -173,26 +351,15 @@ export default class HeicViewerPlugin extends Plugin {
             const rawSrc = el.getAttribute('src');
             if (!rawSrc) return;
 
-            // src may carry a size suffix (e.g. "photo.heic|300"). Strip it
-            // before the extension check, or the embed is skipped entirely,
-            // and before the link lookup, or the file isn't found.
             const src = rawSrc.split('|')[0].trim();
-
             const lower = src.toLowerCase();
             if (!lower.endsWith('.heic') && !lower.endsWith('.heif')) return;
 
             void this.ensureRendered(el, src);
 
-            // Re-apply the size every pass: when the |300 spec is edited,
-            // Obsidian updates the existing embed element in place rather
-            // than making a new one, so without this the change wouldn't
-            // show until the note was closed and reopened.
             const img = el.querySelector('img.heic-image');
             if (img && img.instanceOf(HTMLElement)) this.applySize(el, img);
 
-            // Obsidian (mobile especially) re-adds its "unsupported file" link
-            // inside the embed at arbitrary times; keep everything that isn't
-            // ours hidden on every pass.
             el.childNodes.forEach(child => {
                 if (!child.instanceOf(HTMLElement)) return;
                 if (child.hasClass('heic-own')) return;
@@ -202,16 +369,12 @@ export default class HeicViewerPlugin extends Plugin {
         });
     }
 
-    // Sizes the image per ![[file.heic|300]] / |300x200. Skips the DOM write
-    // when nothing changed, so this is cheap to call on every scan tick.
     private applySize(embed: HTMLElement, img: HTMLElement) {
         const { width, height } = readEmbedSize(embed);
         const signature = `${width ?? ''}x${height ?? ''}`;
         if (img.getAttribute('data-heic-size') === signature) return;
         img.setAttribute('data-heic-size', signature);
 
-        // An explicit dimension has to beat maxWidth: 100%; when only one is
-        // given the other stays auto so the aspect ratio is preserved.
         img.setCssStyles({
             width: width ? `${width}px` : 'auto',
             height: height ? `${height}px` : 'auto',
@@ -230,11 +393,10 @@ export default class HeicViewerPlugin extends Plugin {
         const cached = this.cache.get(file.path);
         if (cached) {
             this.remember(file.path, cached);
-            this.showImage(embed, cached, src);
+            this.showImage(embed, file, cached, src);
             return;
         }
 
-        // Convert lazily, once the embed is scrolled near the viewport.
         const placeholder = embed.createEl('div', {
             text: 'Scroll to load HEIC…',
             cls: 'heic-own heic-placeholder'
@@ -247,17 +409,55 @@ export default class HeicViewerPlugin extends Plugin {
                 placeholder.setText('Converting HEIC…');
                 void this.convert(embed, file, src, placeholder);
             });
-        }, { rootMargin: '50px' });
+        }, { rootMargin: '120px' });
         observer.observe(placeholder);
+    }
+
+    private decodeInline(file: TFile): Promise<DecodedEntry> {
+        const existing = this.pending.get(file.path);
+        if (existing) return existing;
+
+        const task = (async () => {
+            const buffer = await this.app.vault.readBinary(file);
+            const { blob, downscaled } = await this.pool.decode(buffer, INLINE_MAX_DIMENSION);
+            const entry: DecodedEntry = {
+                url: URL.createObjectURL(blob),
+                downscaled
+            };
+            this.remember(file.path, entry);
+            return entry;
+        })();
+
+        this.pending.set(file.path, task);
+        task.finally(() => this.pending.delete(file.path));
+        return task;
+    }
+
+    private decodeFullResolution(file: TFile, entry: DecodedEntry): Promise<string> {
+        if (!entry.downscaled) return Promise.resolve(entry.url);
+        if (entry.fullUrl) return Promise.resolve(entry.fullUrl);
+
+        const existing = this.pendingFull.get(file.path);
+        if (existing) return existing;
+
+        const task = (async () => {
+            const buffer = await this.app.vault.readBinary(file);
+            const { blob } = await this.pool.decode(buffer, 0);
+            const fullUrl = URL.createObjectURL(blob);
+            entry.fullUrl = fullUrl;
+            return fullUrl;
+        })();
+
+        this.pendingFull.set(file.path, task);
+        task.finally(() => this.pendingFull.delete(file.path));
+        return task;
     }
 
     private async convert(embed: HTMLElement, file: TFile, src: string, placeholder: HTMLElement) {
         try {
-            const buffer = await this.app.vault.readBinary(file);
-            const url = URL.createObjectURL(await decodeHeicToPngBlob(buffer));
-            this.remember(file.path, url);
+            const entry = await this.decodeInline(file);
             placeholder.remove();
-            this.showImage(embed, url, src);
+            this.showImage(embed, file, entry, src);
         } catch (error: unknown) {
             placeholder.setText(`Failed to convert ${src}: ${error instanceof Error ? error.message : String(error)}`);
             placeholder.addClass('heic-error');
@@ -265,15 +465,18 @@ export default class HeicViewerPlugin extends Plugin {
         }
     }
 
-    private remember(path: string, url: string) {
-        this.cache.set(path, url);
+    private remember(path: string, entry: DecodedEntry) {
+        this.cache.set(path, entry);
         this.cacheOrder = this.cacheOrder.filter(p => p !== path);
         this.cacheOrder.push(path);
         if (this.cacheOrder.length > this.CACHE_LIMIT) {
             const oldest = this.cacheOrder.shift();
             if (oldest) {
-                const url = this.cache.get(oldest);
-                if (url) URL.revokeObjectURL(url);
+                const oldEntry = this.cache.get(oldest);
+                if (oldEntry) {
+                    URL.revokeObjectURL(oldEntry.url);
+                    if (oldEntry.fullUrl) URL.revokeObjectURL(oldEntry.fullUrl);
+                }
                 this.cache.delete(oldest);
             }
         }
@@ -281,27 +484,20 @@ export default class HeicViewerPlugin extends Plugin {
 
     /* ---- Rendering ----------------------------------------------------------- */
 
-    private showImage(embed: HTMLElement, url: string, src: string) {
+    private showImage(embed: HTMLElement, file: TFile, entry: DecodedEntry, src: string) {
         const img = embed.createEl('img', { cls: 'heic-own heic-image', attr: { alt: src } });
-        img.src = url;
-        // max-width is functional, not cosmetic: without it a 12MP photo
-        // renders at its full pixel width and breaks the note layout.
+        img.src = entry.url;
         img.setCssStyles({
             maxWidth: '100%',
             borderRadius: 'var(--radius-m)',
             cursor: 'zoom-in'
         });
 
-        // Honor ![[file.heic|300]] / |300x200 sizing.
         this.applySize(embed, img);
 
         setInvert(img, this.settings.invertColors);
         setBackground(embed, this.settings.backgroundMode, this.settings.customBackgroundColor);
 
-        // Open the lightbox on a tap. Detection uses pointer events instead
-        // of click: on iOS, if anything in the editor calls preventDefault on
-        // the touch, the synthesized click never fires -- pointerup always
-        // does. The click listener only suppresses Obsidian's own preview.
         let downX = 0, downY = 0, downTime = 0;
         img.addEventListener('pointerdown', event => {
             downX = event.clientX;
@@ -311,11 +507,22 @@ export default class HeicViewerPlugin extends Plugin {
         img.addEventListener('pointerup', event => {
             const moved = Math.hypot(event.clientX - downX, event.clientY - downY) > 10;
             const quick = Date.now() - downTime < 500;
-            if (moved || !quick) return; // a scroll or long-press, not a tap
+            if (moved || !quick) return;
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
-            new HeicLightbox(url, this.settings).open();
+
+            const initialUrl = entry.fullUrl || entry.url;
+            const lightbox = new HeicLightbox(initialUrl, this.settings);
+            lightbox.open();
+
+            if (entry.downscaled && !entry.fullUrl) {
+                void this.decodeFullResolution(file, entry)
+                    .then(fullUrl => lightbox.upgradeImage(fullUrl))
+                    .catch(() => {
+                        // Keep the already-visible 1600px preview if full decode fails.
+                    });
+            }
         }, { capture: true });
         img.addEventListener('click', event => {
             event.preventDefault();
@@ -323,8 +530,6 @@ export default class HeicViewerPlugin extends Plugin {
             event.stopImmediatePropagation();
         }, { capture: true });
 
-        // A failed blob load falls back to showing alt text (the filename);
-        // show a clear message instead.
         img.addEventListener('error', () => {
             const msg = embed.createEl('div', {
                 text: `Couldn't display ${src}.`,
@@ -397,16 +602,8 @@ class HeicSettingTab extends PluginSettingTab {
     }
 }
 
-
 /* ========================================================================== *
  *  Lightbox                                                                  *
- *                                                                            *
- *  A plain fullscreen overlay appended to the document body. It does NOT     *
- *  use Obsidian's Modal, so none of Obsidian's per-platform modal styling    *
- *  applies to it: its geometry is fully its own on desktop, tablet, and      *
- *  phone. All input is handled through Pointer Events (one code path for     *
- *  mouse, touch, and pen), and zoom always works through the on-screen       *
- *  buttons even if a gesture misbehaves on some device.                      *
  * ========================================================================== */
 
 type LightboxBackground = 'default' | 'black' | 'white';
@@ -414,37 +611,30 @@ type LightboxBackground = 'default' | 'black' | 'white';
 class HeicLightbox {
     private root: HTMLElement;
     private imgEl!: HTMLImageElement;
+    private closed = false;
 
-    // Transform state. Scale 1 = image fitted to screen.
     private scale = 1;
     private tx = 0;
     private ty = 0;
     private readonly MIN_SCALE = 0.2;
     private readonly MAX_SCALE = 8;
 
-    // Momentary overrides for this viewing session only; never persisted.
-    // Background: configured -> black -> white -> configured.
     private background: LightboxBackground = 'default';
     private invert = false;
 
-    // Gesture state (Pointer Events).
     private pointers = new Map<number, { x: number; y: number }>();
     private pinchStartDistance = 0;
     private pinchStartScale = 1;
     private panStart: { x: number; y: number; tx: number; ty: number } | null = null;
+    private tapStart: { x: number; y: number; time: number } | null = null;
 
     private onKeyDown = (event: KeyboardEvent) => {
         if (event.key === 'Escape') this.close();
     };
 
     constructor(imageUrl: string, private settings: HeicViewerSettings) {
-        // Start from the configured settings; both can be changed for this
-        // viewing session via the buttons, without touching saved settings.
         this.invert = settings.invertColors;
 
-        // Every critical style is set from JS so the lightbox works even if
-        // styles.css never made it onto the device (a repeated mobile failure
-        // mode). The classes remain for optional cosmetic theming only.
         this.root = activeDocument.createElement('div');
         this.root.addClass('heic-lightbox');
         this.root.setCssStyles({
@@ -456,7 +646,7 @@ class HeicLightbox {
             zIndex: '9999',
             overflow: 'hidden',
             cursor: 'grab',
-            touchAction: 'none' // all touch input goes to the pointer handlers
+            touchAction: 'none'
         });
         this.applyBackground();
 
@@ -464,8 +654,6 @@ class HeicLightbox {
         this.imgEl.src = imageUrl;
         this.imgEl.draggable = false;
         setInvert(this.imgEl, this.invert);
-        // width/height 100% + object-fit: contain guarantees the whole image
-        // fits the screen at scale 1 on any resolution.
         this.imgEl.setCssStyles({
             width: '100%',
             height: '100%',
@@ -484,17 +672,19 @@ class HeicLightbox {
         activeDocument.addEventListener('keydown', this.onKeyDown);
     }
 
+    upgradeImage(fullUrl: string) {
+        if (this.closed) return;
+        this.imgEl.src = fullUrl;
+    }
+
     close() {
+        if (this.closed) return;
+        this.closed = true;
         activeDocument.removeEventListener('keydown', this.onKeyDown);
         this.root.remove();
     }
 
-    /* ---- Background ---------------------------------------------------- */
-
     private applyBackground() {
-        // 'default' means "whatever the plugin settings say" -- including a
-        // custom color -- not the theme color. Transparent falls back to the
-        // theme background so the note text behind doesn't show through.
         let color: string;
         if (this.background === 'black') {
             color = '#000000';
@@ -508,18 +698,19 @@ class HeicLightbox {
         this.root.setCssStyles({ background: color });
     }
 
-    /* ---- Controls -------------------------------------------------------- */
-
     private buildControls() {
         const bar = this.root.createEl('div', { cls: 'heic-lightbox-controls' });
+        const isMobile = activeDocument.body.classList.contains('is-mobile');
         bar.setCssStyles({
             position: 'absolute',
-            top: 'calc(env(safe-area-inset-top, 0px) + 12px)', // below any notch/status bar
+            top: isMobile
+                ? 'calc(max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px), 44px) + 12px)'
+                : 'calc(env(safe-area-inset-top, 0px) + 12px)',
             right: '12px',
             display: 'flex',
-            gap: '8px'
+            gap: '8px',
+            zIndex: '1'
         });
-        // Taps on the control bar must never start an image gesture.
         bar.addEventListener('pointerdown', event => event.stopPropagation());
 
         this.button(bar, 'contrast', 'Invert image colors', () => {
@@ -540,7 +731,7 @@ class HeicLightbox {
     private button(bar: HTMLElement, icon: string, label: string, onClick: () => void) {
         const btn = bar.createEl('button', { cls: 'heic-lightbox-button', attr: { 'aria-label': label } });
         btn.setCssStyles({
-            width: '44px', // comfortable touch target
+            width: '44px',
             height: '44px',
             borderRadius: '50%',
             border: 'none',
@@ -556,11 +747,8 @@ class HeicLightbox {
         btn.addEventListener('click', onClick);
     }
 
-    /* ---- Zoom & pan --------------------------------------------------------- */
-
     private setScale(value: number) {
         this.scale = Math.min(this.MAX_SCALE, Math.max(this.MIN_SCALE, value));
-        // At or below fit size the whole image is visible; keep it centered.
         if (this.scale <= 1) {
             this.tx = 0;
             this.ty = 0;
@@ -586,10 +774,16 @@ class HeicLightbox {
             surface.setPointerCapture(event.pointerId);
             this.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
-            if (this.pointers.size === 1 && this.scale > 1) {
-                this.panStart = { x: event.clientX, y: event.clientY, tx: this.tx, ty: this.ty };
-                surface.setCssStyles({ cursor: 'grabbing' });
+            if (this.pointers.size === 1) {
+                this.tapStart = this.scale <= 1
+                    ? { x: event.clientX, y: event.clientY, time: Date.now() }
+                    : null;
+                if (this.scale > 1) {
+                    this.panStart = { x: event.clientX, y: event.clientY, tx: this.tx, ty: this.ty };
+                    surface.setCssStyles({ cursor: 'grabbing' });
+                }
             } else if (this.pointers.size === 2) {
+                this.tapStart = null;
                 this.panStart = null;
                 this.pinchStartDistance = this.pointerDistance();
                 this.pinchStartScale = this.scale;
@@ -601,6 +795,10 @@ class HeicLightbox {
             if (!p) return;
             p.x = event.clientX;
             p.y = event.clientY;
+
+            if (this.tapStart && Math.hypot(event.clientX - this.tapStart.x, event.clientY - this.tapStart.y) > 10) {
+                this.tapStart = null;
+            }
 
             if (this.pointers.size === 2 && this.pinchStartDistance > 0) {
                 this.setScale(this.pinchStartScale * (this.pointerDistance() / this.pinchStartDistance));
@@ -615,14 +813,18 @@ class HeicLightbox {
             if (!this.pointers.delete(event.pointerId)) return;
             if (this.pointers.size < 2) this.pinchStartDistance = 0;
             if (this.pointers.size === 0) {
+                const tap = this.tapStart;
+                this.tapStart = null;
                 this.panStart = null;
                 surface.setCssStyles({ cursor: 'grab' });
+                if (tap && Date.now() - tap.time < 300) {
+                    this.close();
+                }
             }
         };
         surface.addEventListener('pointerup', endPointer);
         surface.addEventListener('pointercancel', endPointer);
 
-        // Mouse wheel / trackpad zoom (desktop).
         surface.addEventListener('wheel', event => {
             event.preventDefault();
             this.setScale(this.scale * (1 - event.deltaY * 0.0015));
