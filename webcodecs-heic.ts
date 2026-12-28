@@ -1057,7 +1057,7 @@ function applyHeifTransform(
 }
 
 const MAX_INFLIGHT_PER_DECODER = 4;
-const GPU_FLUSH_BATCH_SIZE = 2;
+const TAIL_KEEP_ALIVE_FRAMES = 4;
 
 export class WebCodecsHeicDecoder {
     private supportCache = new Map<string, Promise<string | null>>();
@@ -1309,19 +1309,19 @@ export class WebCodecsHeicDecoder {
         const scaleX = postRotW / parsed.rawWidth;
         const scaleY = postRotH / parsed.rawHeight;
 
-        // Keep drawn VideoFrames alive until Canvas2D GPU commands are committed via a 1x1 readback,
-        // preventing Chromium/Android MediaCodec from freeing/zeroing AHardwareBuffers (green blocks)
-        // before Skia finishes rasterizing deferred drawImage calls.
-        const drawnBatch: WebCodecsVideoFrame[] = [];
-        const commitAndReleaseBatch = () => {
-            if (drawnBatch.length === 0) return;
+        // Keep a sliding window of the most recent drawn VideoFrames alive so Skia has time to
+        // rasterize earlier tiles without per-tile GPU stalls, then commit the GPU queue ONCE
+        // right after decoder.flush() before closing the final frames and decoder.
+        const tailFrames: WebCodecsVideoFrame[] = [];
+        const commitAndReleaseTail = () => {
+            if (tailFrames.length === 0) return;
             try {
                 ctx.getImageData?.(0, 0, 1, 1);
             } catch {
                 // Ignore readback error.
             }
-            while (drawnBatch.length > 0) {
-                const f = drawnBatch.pop()!;
+            while (tailFrames.length > 0) {
+                const f = tailFrames.shift()!;
                 try {
                     f.close();
                 } catch {
@@ -1368,9 +1368,14 @@ export class WebCodecsHeicDecoder {
                             firstFrameFired = true;
                             onFirstFrame?.();
                         }
-                        drawnBatch.push(frame);
-                        if (drawnBatch.length >= GPU_FLUSH_BATCH_SIZE) {
-                            commitAndReleaseBatch();
+                        tailFrames.push(frame);
+                        if (tailFrames.length > TAIL_KEEP_ALIVE_FRAMES) {
+                            const oldest = tailFrames.shift()!;
+                            try {
+                                oldest.close();
+                            } catch {
+                                // Ignore.
+                            }
                         }
                     } else {
                         frame.close();
@@ -1426,11 +1431,11 @@ export class WebCodecsHeicDecoder {
                     setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000)
                 )
             ]);
-            commitAndReleaseBatch();
+            commitAndReleaseTail();
             if (decodeError) throw decodeError;
             return decodedFrames === parsed.tiles.length;
         } finally {
-            commitAndReleaseBatch();
+            commitAndReleaseTail();
             ctx.restore();
             if (decoder && decoder.state !== 'closed') {
                 try {

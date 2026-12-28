@@ -1705,27 +1705,18 @@ export default class HeicViewerPlugin extends Plugin {
             }
             return best;
         };
-        let detachedSince = 0;
         const isCancelled = () => {
+            // Only cancel if at least one watcher is still connected AND all connected watchers
+            // have scrolled far away (>1800px). Never abort an in-flight decode just because
+            // CodeMirror 6 (Live Preview) briefly detached an embed DOM node during layout reflow.
             let anyConnected = false;
             for (const w of watchers) {
                 if (w.isConnected) {
                     anyConnected = true;
-                    detachedSince = 0;
                     if (!isElementFarOutOfView(w)) return false;
                 }
             }
-            if (!anyConnected) {
-                // Grace period for transient CodeMirror 6 (Live Preview) DOM widget recycles
-                // triggered when an earlier image mounts and shifts document height.
-                const now = Date.now();
-                if (detachedSince === 0) {
-                    detachedSince = now;
-                    return false;
-                }
-                return now - detachedSince > 400;
-            }
-            return true;
+            return anyConnected;
         };
 
         const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
