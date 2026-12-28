@@ -10,6 +10,9 @@ declare const __HEIC_WORKER_CODE__: string;
 declare const __HEIC_WEBCODECS_WORKER_CODE__: string;
 declare const __HEIC_WASM_BASE64__: string;
 
+// Bind macro once so esbuild never inlines the 1.5MB Base64 WASM string twice.
+const HEIC_WASM_BASE64 = __HEIC_WASM_BASE64__;
+
 /* ========================================================================== *
  *  Settings & Constants                                                      *
  * ========================================================================== */
@@ -576,7 +579,7 @@ class HeicWorkerPool {
 
     private ensureWasmBytes(): Uint8Array {
         if (!this.wasmBytes) {
-            this.wasmBytes = base64ToUint8Array(__HEIC_WASM_BASE64__);
+            this.wasmBytes = base64ToUint8Array(HEIC_WASM_BASE64);
         }
         return this.wasmBytes;
     }
@@ -588,7 +591,7 @@ class HeicWorkerPool {
                 // Decode Base64 WASM off the main thread via Chromium's native data: URL fetch
                 // (avoids blocking Obsidian startup with synchronous JS atob + 1.1M byte loop).
                 try {
-                    const res = await fetch('data:application/wasm;base64,' + __HEIC_WASM_BASE64__);
+                    const res = await fetch('data:application/wasm;base64,' + HEIC_WASM_BASE64);
                     const buf = await res.arrayBuffer();
                     this.wasmBytes = new Uint8Array(buf);
                 } catch {
