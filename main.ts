@@ -1,8 +1,10 @@
 import { App, Platform, Plugin, PluginSettingTab, Setting, TFile, setIcon } from 'obsidian';
 import {
+    ExifJpegPreview,
     HeicColorSpace,
     HeicHdrTransfer,
     WebCodecsHeicDecoder,
+    extractExifJpegThumbnail,
     parseHeicForWebCodecs
 } from './webcodecs-heic';
 
@@ -949,6 +951,7 @@ export default class HeicViewerPlugin extends Plugin {
     private heicIndexBuilt = false;
     private heicByPath = new Map<string, TFile>();
     private heicByName = new Map<string, TFile[]>();
+    private mobileRangeSupported: boolean | null = null;
 
     private async loadExternalWasmBytes(): Promise<Uint8Array> {
         const pluginDir = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
@@ -1425,6 +1428,126 @@ export default class HeicViewerPlugin extends Plugin {
         return buf;
     }
 
+    private async readFileHeadFast(file: TFile): Promise<ArrayBuffer | null> {
+        const HEAD_BYTES = 131072; // 128KB covers meta + Exif JPEG thumbnail at start of HEIC
+        if (file.stat.size <= 256 * 1024) return null;
+
+        if (Platform.isDesktopApp) {
+            try {
+                const adapter = this.app.vault.adapter as unknown as { getFullPath?: (p: string) => string };
+                const fullPath = typeof adapter.getFullPath === 'function' ? adapter.getFullPath(file.path) : null;
+                if (fullPath) {
+                    // eslint-disable-next-line @typescript-eslint/no-var-requires
+                    const fsPromises = (require('fs') as typeof import('fs')).promises;
+                    const fh = await fsPromises.open(fullPath, 'r');
+                    try {
+                        const len = Math.min(HEAD_BYTES, file.stat.size);
+                        const nodeBuf = Buffer.allocUnsafe(len);
+                        const { bytesRead } = await fh.read(nodeBuf, 0, len, 0);
+                        if (bytesRead > 32) {
+                            return nodeBuf.buffer.slice(nodeBuf.byteOffset, nodeBuf.byteOffset + bytesRead);
+                        }
+                    } finally {
+                        await fh.close();
+                    }
+                }
+            } catch {
+                return null;
+            }
+            return null;
+        }
+
+        // Mobile: try HTTP Range 206 peek so the 14KB Exif JPEG thumbnail arrives in ~5ms
+        // before the full 5-12MB HEIC finishes transferring. If local server returns 200 (no Range),
+        // cancel stream immediately and disable Range peeks for the session.
+        if (this.mobileRangeSupported === false) return null;
+        try {
+            const resourceUrl = this.app.vault.getResourcePath(file);
+            if (!resourceUrl) return null;
+            const res = await fetch(resourceUrl, { headers: { Range: `bytes=0-${HEAD_BYTES - 1}` } });
+            if (res.status === 206) {
+                this.mobileRangeSupported = true;
+                const ab = await res.arrayBuffer();
+                return ab.byteLength > 32 ? ab : null;
+            }
+            this.mobileRangeSupported = false;
+            try {
+                await res.body?.cancel();
+            } catch {
+                // Ignore cancel error.
+            }
+        } catch {
+            this.mobileRangeSupported = false;
+        }
+        return null;
+    }
+
+    private async paintExifPreview(
+        exif: ExifJpegPreview,
+        embed: HTMLElement,
+        placeholder: HTMLElement,
+        file: TFile,
+        src: string,
+        maxDimension: number,
+        cacheKey: string,
+        previewRef: { el: HTMLCanvasElement | null; fullMounted: boolean },
+        isCancelled: () => boolean
+    ): Promise<boolean> {
+        if (previewRef.fullMounted || previewRef.el || isCancelled() || !embed.isConnected) return false;
+        const srcW = exif.displayWidth > 0 ? exif.displayWidth : exif.thumbWidth;
+        const srcH = exif.displayHeight > 0 ? exif.displayHeight : exif.thumbHeight;
+        const { targetW, targetH } = computeTargetSize(srcW, srcH, maxDimension);
+
+        const blob = new Blob([exif.jpeg], { type: 'image/jpeg' });
+        let bmp: ImageBitmap | null = null;
+        try {
+            if (typeof createImageBitmap === 'function') {
+                bmp = await createImageBitmap(blob);
+            }
+        } catch {
+            bmp = null;
+        }
+        if (!bmp) return false;
+
+        if (previewRef.fullMounted || previewRef.el || isCancelled() || !embed.isConnected) {
+            bmp.close();
+            return false;
+        }
+
+        const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, false, cacheKey, false);
+        const ctx = preview.getContext('2d');
+        if (!ctx) {
+            bmp.close();
+            return false;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'medium';
+
+        // If the Exif thumbnail orientation differs from the primary image's irot display aspect, rotate it to match.
+        const primaryPortrait = srcH > srcW;
+        const thumbPortrait = bmp.height > bmp.width;
+        const needsPrimaryRot = exif.rotationCCW !== 0 && primaryPortrait !== thumbPortrait;
+        if (needsPrimaryRot || exif.mirrorAxis !== null) {
+            ctx.save();
+            ctx.translate(targetW / 2, targetH / 2);
+            if (exif.mirrorAxis === 0) ctx.scale(1, -1);
+            else if (exif.mirrorAxis === 1) ctx.scale(-1, 1);
+            if (needsPrimaryRot) ctx.rotate((-exif.rotationCCW * Math.PI) / 180);
+            const swap = needsPrimaryRot && (exif.rotationCCW === 90 || exif.rotationCCW === 270);
+            const dw = swap ? targetH : targetW;
+            const dh = swap ? targetW : targetH;
+            ctx.drawImage(bmp, -dw / 2, -dh / 2, dw, dh);
+            ctx.restore();
+        } else {
+            ctx.drawImage(bmp, 0, 0, targetW, targetH);
+        }
+        bmp.close();
+
+        previewRef.el = preview;
+        this.mountDisplayCanvas(embed, placeholder, preview);
+        return true;
+    }
+
     private readBinaryPrefetched(file: TFile): Promise<ArrayBuffer> {
         const key = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const existing = this.readPrefetch.get(key);
@@ -1503,9 +1626,41 @@ export default class HeicViewerPlugin extends Plugin {
         };
 
         const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
+        const previewRef: { el: HTMLCanvasElement | null; fullMounted: boolean } = { el: null, fullMounted: false };
+
+        const mountFinalCanvas = (finalCanvas: HTMLCanvasElement) => {
+            previewRef.fullMounted = true;
+            const targetToReplace = previewRef.el && previewRef.el.isConnected ? previewRef.el : placeholder;
+            this.mountDisplayCanvas(embed, targetToReplace, finalCanvas);
+            if (previewRef.el && previewRef.el.isConnected && previewRef.el !== finalCanvas) {
+                previewRef.el.remove();
+            }
+            previewRef.el = null;
+        };
+
         const task = (async (): Promise<DecodedEntry> => {
-            const buffer = await this.readBinaryPrefetched(file);
+            // Instant head-only 128KB peek: displays the embedded ~15KB Exif JPEG thumbnail in ~5-15ms
+            // while the full 5-12MB HEIC is still being read and decoded in parallel.
+            const fullReadPromise = this.readBinaryPrefetched(file);
+            void this.readFileHeadFast(file).then(headBuf => {
+                if (!headBuf || previewRef.fullMounted || previewRef.el || isCancelled()) return;
+                const exif = extractExifJpegThumbnail(headBuf);
+                if (exif) {
+                    void this.paintExifPreview(exif, embed, placeholder, file, src, maxDimension, key, previewRef, isCancelled);
+                }
+            }).catch(() => {});
+
+            const buffer = await fullReadPromise;
             if (isCancelled()) throw new JobCancelledError();
+
+            // If head-peek wasn't used (e.g. mobile server without HTTP Range 206), still paint the ~3ms
+            // Exif JPEG preview immediately from the loaded buffer before HEVC decoding begins.
+            if (!previewRef.el && !previewRef.fullMounted) {
+                const exif = extractExifJpegThumbnail(buffer);
+                if (exif) {
+                    void this.paintExifPreview(exif, embed, placeholder, file, src, maxDimension, key, previewRef, isCancelled);
+                }
+            }
 
             // Parse container once in pure JS (<1ms): serves both WebCodecs capability pre-check
             // (so Windows Electron without HEVC WebCodecs skips worker buffer copy in 0ms)
@@ -1548,7 +1703,7 @@ export default class HeicViewerPlugin extends Plugin {
                         hwCtx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
                         hwCanvas.setAttribute('data-heic-painted', 'full');
-                        this.mountDisplayCanvas(embed, placeholder, hwCanvas);
+                        mountFinalCanvas(hwCanvas);
                         return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false);
                     }
                     hwRes.bitmap.close();
@@ -1561,12 +1716,8 @@ export default class HeicViewerPlugin extends Plugin {
                 const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
                 const hwCtx = get2DContext(hwCanvas, colorSpace);
                 if (hwCtx) {
-                    let fullMounted = false;
-                    const thumbRef: { el: HTMLCanvasElement | null } = { el: null };
-
-                    // Instant ~20ms progressive preview from embedded single-tile thumbnail (thmb)
-                    // while full-resolution tiles decode in parallel, then swap cleanly to crisp full image.
-                    if (parsed.isGrid && parsed.thumbnail) {
+                    // Instant ~20ms progressive preview from embedded HEVC thmb (only if Exif JPEG preview didn't already mount).
+                    if (parsed.isGrid && parsed.thumbnail && !previewRef.el) {
                         const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, false, key, false);
                         const previewCtx = get2DContext(preview, colorSpace);
                         if (previewCtx) {
@@ -1576,15 +1727,13 @@ export default class HeicViewerPlugin extends Plugin {
                                 previewCtx,
                                 targetW,
                                 targetH,
-                                () => fullMounted || isCancelled()
+                                () => previewRef.fullMounted || previewRef.el !== null || isCancelled()
                             ).then(ok => {
-                                if (ok && !fullMounted && !isCancelled() && embed.isConnected) {
-                                    thumbRef.el = preview;
+                                if (ok && !previewRef.fullMounted && !previewRef.el && !isCancelled() && embed.isConnected) {
+                                    previewRef.el = preview;
                                     this.mountDisplayCanvas(embed, placeholder, preview);
                                 }
-                            }).catch(() => {
-                                // Ignore thumbnail preview failure; full decode continues unaffected.
-                            });
+                            }).catch(() => {});
                         }
                     }
 
@@ -1601,21 +1750,14 @@ export default class HeicViewerPlugin extends Plugin {
                             throw new JobCancelledError();
                         }
                         if (hwOk) {
-                            fullMounted = true;
                             hwCanvas.setAttribute('data-heic-painted', 'full');
-                            this.mountDisplayCanvas(embed, thumbRef.el && thumbRef.el.isConnected ? thumbRef.el : placeholder, hwCanvas);
-                            if (thumbRef.el && thumbRef.el.isConnected) thumbRef.el.remove();
+                            mountFinalCanvas(hwCanvas);
                             return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
                         }
                     } catch (err) {
-                        if (err instanceof JobCancelledError) {
-                            fullMounted = true;
-                            if (thumbRef.el && thumbRef.el.isConnected) thumbRef.el.remove();
-                            throw err;
-                        }
+                        if (err instanceof JobCancelledError) throw err;
                         // Fall through seamlessly to SIMD128 WASM + WebGL2.
                     }
-                    if (thumbRef.el && thumbRef.el.isConnected) thumbRef.el.remove();
                 }
             }
 
@@ -1659,6 +1801,8 @@ export default class HeicViewerPlugin extends Plugin {
                 Math.max(info.thumbW, info.thumbH) >= Math.max(targetW, targetH) * 0.85
             ) {
                 const thumbOut = await this.pool.decodeThumbnail(fileKey, buffer, maxDimension, getPriority, isCancelled);
+                previewRef.fullMounted = true;
+                if (previewRef.el && previewRef.el.isConnected) previewRef.el.remove();
                 return await this.presentOutputOnCanvas(embed, placeholder, file, src, thumbOut, true, info.hasAlpha, key);
             }
 
@@ -1669,11 +1813,9 @@ export default class HeicViewerPlugin extends Plugin {
 
             // Fast path B: Parallel 1-row work-stealing Grid-Tile decoding (with WebGL2 YUV420 GPU shader on 8-bit opaque photos).
             let tiledSuccess = false;
-            let wasmFullMounted = false;
-            const wasmThumbRef: { el: HTMLCanvasElement | null } = { el: null };
             if (info.tiling && typeof OffscreenCanvas !== 'undefined') {
-                // Progressive ~20ms thumbnail preview on desktop WASM while full-res rows decode in parallel.
-                if (info.hasThumbnail) {
+                // Progressive ~20ms HEVC thumbnail preview on desktop WASM (only if Exif JPEG preview didn't already mount).
+                if (info.hasThumbnail && !previewRef.el) {
                     const preview = this.createDisplayCanvas(embed, file, src, targetW, targetH, true, info.hasAlpha, key, false);
                     const previewCtx = get2DContext(preview, colorSpace);
                     if (previewCtx) {
@@ -1682,18 +1824,16 @@ export default class HeicViewerPlugin extends Plugin {
                             buffer,
                             Math.min(512, maxDimension),
                             () => getPriority() - 500,
-                            () => wasmFullMounted || isCancelled()
+                            () => previewRef.fullMounted || previewRef.el !== null || isCancelled()
                         ).then(thumbOut => {
-                            if (wasmFullMounted || isCancelled() || !embed.isConnected) {
+                            if (previewRef.fullMounted || previewRef.el || isCancelled() || !embed.isConnected) {
                                 thumbOut.bitmap?.close();
                                 return;
                             }
                             this.drawOutputToCanvas(previewCtx, thumbOut, targetW, targetH);
-                            wasmThumbRef.el = preview;
+                            previewRef.el = preview;
                             this.mountDisplayCanvas(embed, placeholder, preview);
-                        }).catch(() => {
-                            // Ignore thumbnail preview failure; full decode continues unaffected.
-                        });
+                        }).catch(() => {});
                     }
                 }
 
@@ -1715,17 +1855,11 @@ export default class HeicViewerPlugin extends Plugin {
                         hdrTransfer,
                         colorSpace
                     );
-                    wasmFullMounted = true;
                     canvas.setAttribute('data-heic-painted', 'full');
-                    this.mountDisplayCanvas(embed, wasmThumbRef.el && wasmThumbRef.el.isConnected ? wasmThumbRef.el : placeholder, canvas);
-                    if (wasmThumbRef.el && wasmThumbRef.el.isConnected) wasmThumbRef.el.remove();
+                    mountFinalCanvas(canvas);
                     tiledSuccess = true;
                 } catch (err) {
-                    if (err instanceof JobCancelledError) {
-                        wasmFullMounted = true;
-                        if (wasmThumbRef.el && wasmThumbRef.el.isConnected) wasmThumbRef.el.remove();
-                        throw err;
-                    }
+                    if (err instanceof JobCancelledError) throw err;
                     // Fall back to whole-image decode if tile decoding fails on an unusual HEIC.
                 }
             }
@@ -1742,11 +1876,9 @@ export default class HeicViewerPlugin extends Plugin {
                     hdrTransfer,
                     colorSpace
                 );
-                wasmFullMounted = true;
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
                 canvas.setAttribute('data-heic-painted', 'full');
-                this.mountDisplayCanvas(embed, wasmThumbRef.el && wasmThumbRef.el.isConnected ? wasmThumbRef.el : placeholder, canvas);
-                if (wasmThumbRef.el && wasmThumbRef.el.isConnected) wasmThumbRef.el.remove();
+                mountFinalCanvas(canvas);
             }
 
             // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
@@ -1756,6 +1888,7 @@ export default class HeicViewerPlugin extends Plugin {
 
         this.pending.set(key, task);
         task.finally(() => {
+            previewRef.fullMounted = true;
             this.pending.delete(key);
             this.pendingEmbeds.delete(key);
         });

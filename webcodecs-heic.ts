@@ -15,6 +15,16 @@ export interface HeicTileLocation {
 export type HeicColorSpace = 'srgb' | 'display-p3';
 export type HeicHdrTransfer = 'none' | 'pq' | 'hlg';
 
+export interface ExifJpegPreview {
+    jpeg: Uint8Array;
+    thumbWidth: number;
+    thumbHeight: number;
+    displayWidth: number;
+    displayHeight: number;
+    rotationCCW: 0 | 90 | 180 | 270;
+    mirrorAxis: null | 0 | 1;
+}
+
 export interface ParsedHeicThumbnail {
     rawWidth: number;
     rawHeight: number;
@@ -627,6 +637,279 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
         idatOffset,
         idatLength
     };
+}
+
+/**
+ * Extracts an embedded JPEG thumbnail from a HEIC file's Exif item (commonly present in
+ * Android/realme/OPPO/Xiaomi/camera HEICs right inside the first 32-128KB of the file).
+ * Works on BOTH a full ArrayBuffer and a 128KB head-only prefix buffer.
+ */
+export function extractExifJpegThumbnail(buffer: ArrayBuffer): ExifJpegPreview | null {
+    const bytes = new Uint8Array(buffer);
+    const view = new DataView(buffer);
+    if (bytes.length < 32) return null;
+
+    // Walk top-level boxes; stop gracefully if mdat is truncated (head-only prefix read).
+    let metaBox: BoxHeader | null = null;
+    let pos = 0;
+    while (pos + 8 <= bytes.length) {
+        let size = view.getUint32(pos, false);
+        const type = readFourCC(bytes, pos + 4);
+        let headerSize = 8;
+        if (size === 1) {
+            if (pos + 16 > bytes.length) break;
+            size = readUIntBE(view, pos + 8, 8);
+            headerSize = 16;
+        } else if (size === 0) {
+            size = bytes.length - pos;
+        }
+        if (size < headerSize || pos + size > bytes.length) break;
+        if (type === 'meta') {
+            metaBox = { type, start: pos, dataStart: pos + headerSize, end: pos + size };
+            break;
+        }
+        pos += size;
+    }
+    if (!metaBox || metaBox.dataStart + 4 > metaBox.end) return null;
+
+    const metaChildren = iterateBoxes(bytes, view, metaBox.dataStart + 4, metaBox.end);
+    let primaryItemId = -1;
+    const exifItemIds: number[] = [];
+    const ilocMap = new Map<number, HeicTileLocation>();
+    const properties: ItemProperty[] = [];
+    const itemPropIndices = new Map<number, number[]>();
+    let idatOffset = 0;
+
+    for (const box of metaChildren) {
+        if (box.type === 'pitm') {
+            if (box.dataStart + 6 > box.end) continue;
+            const version = bytes[box.dataStart];
+            primaryItemId = version === 0
+                ? view.getUint16(box.dataStart + 4, false)
+                : view.getUint32(box.dataStart + 4, false);
+        } else if (box.type === 'idat') {
+            idatOffset = box.dataStart;
+        } else if (box.type === 'iinf') {
+            if (box.dataStart + 6 > box.end) continue;
+            const version = bytes[box.dataStart];
+            const entryStart = box.dataStart + (version === 0 ? 6 : 8);
+            const infeBoxes = iterateBoxes(bytes, view, entryStart, box.end);
+            for (const infe of infeBoxes) {
+                if (infe.type !== 'infe' || infe.dataStart + 12 > infe.end) continue;
+                const infeVer = bytes[infe.dataStart];
+                if (infeVer === 2) {
+                    const itemId = view.getUint16(infe.dataStart + 4, false);
+                    if (readFourCC(bytes, infe.dataStart + 8) === 'Exif') exifItemIds.push(itemId);
+                } else if (infeVer === 3) {
+                    const itemId = view.getUint32(infe.dataStart + 4, false);
+                    if (readFourCC(bytes, infe.dataStart + 10) === 'Exif') exifItemIds.push(itemId);
+                }
+            }
+        } else if (box.type === 'iloc') {
+            if (box.dataStart + 8 > box.end) continue;
+            const version = bytes[box.dataStart];
+            let p = box.dataStart + 4;
+            const sizeByte0 = bytes[p++];
+            const sizeByte1 = bytes[p++];
+            const offsetSize = (sizeByte0 >> 4) & 0x0f;
+            const lengthSize = sizeByte0 & 0x0f;
+            const baseOffsetSize = (sizeByte1 >> 4) & 0x0f;
+            const indexSize = (version === 1 || version === 2) ? (sizeByte1 & 0x0f) : 0;
+            const itemCount = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+            p += version < 2 ? 2 : 4;
+
+            for (let i = 0; i < itemCount && p < box.end; i++) {
+                const itemId = version < 2 ? view.getUint16(p, false) : view.getUint32(p, false);
+                p += version < 2 ? 2 : 4;
+                let constructionMethod = 0;
+                if (version === 1 || version === 2) {
+                    constructionMethod = view.getUint16(p, false) & 0x0f;
+                    p += 2;
+                }
+                const dataRefIdx = view.getUint16(p, false);
+                p += 2;
+                const baseOffset = readUIntBE(view, p, baseOffsetSize);
+                p += baseOffsetSize;
+                const extentCount = view.getUint16(p, false);
+                p += 2;
+                const extents: Array<{ offset: number; length: number }> = [];
+                for (let e = 0; e < extentCount; e++) {
+                    if ((version === 1 || version === 2) && indexSize > 0) p += indexSize;
+                    const extOffset = readUIntBE(view, p, offsetSize);
+                    p += offsetSize;
+                    const extLength = readUIntBE(view, p, lengthSize);
+                    p += lengthSize;
+                    extents.push({ offset: baseOffset + extOffset, length: extLength });
+                }
+                if (dataRefIdx === 0 && (constructionMethod === 0 || constructionMethod === 1)) {
+                    ilocMap.set(itemId, { itemId, extents, constructionMethod });
+                }
+            }
+        } else if (box.type === 'iprp') {
+            const iprpChildren = iterateBoxes(bytes, view, box.dataStart, box.end);
+            for (const sub of iprpChildren) {
+                if (sub.type === 'ipco') {
+                    for (const pb of iterateBoxes(bytes, view, sub.dataStart, sub.end)) {
+                        const prop: ItemProperty = { type: pb.type };
+                        if (pb.type === 'ispe' && pb.dataStart + 12 <= pb.end) {
+                            prop.ispe = {
+                                width: view.getUint32(pb.dataStart + 4, false),
+                                height: view.getUint32(pb.dataStart + 8, false)
+                            };
+                        } else if (pb.type === 'irot' && pb.dataStart + 1 <= pb.end) {
+                            prop.irot = ((bytes[pb.dataStart] & 0x03) * 90) as 0 | 90 | 180 | 270;
+                        } else if (pb.type === 'imir' && pb.dataStart + 1 <= pb.end) {
+                            prop.imir = (bytes[pb.dataStart] & 0x01) as 0 | 1;
+                        }
+                        properties.push(prop);
+                    }
+                } else if (sub.type === 'ipma') {
+                    if (sub.dataStart + 8 > sub.end) continue;
+                    const version = bytes[sub.dataStart];
+                    const flags = (bytes[sub.dataStart + 1] << 16) | (bytes[sub.dataStart + 2] << 8) | bytes[sub.dataStart + 3];
+                    const largePropIdx = (flags & 1) !== 0;
+                    let p = sub.dataStart + 4;
+                    const entryCount = view.getUint32(p, false);
+                    p += 4;
+                    for (let i = 0; i < entryCount && p < sub.end; i++) {
+                        const itemId = version < 1 ? view.getUint16(p, false) : view.getUint32(p, false);
+                        p += version < 1 ? 2 : 4;
+                        const assocCount = bytes[p++];
+                        let arr = itemPropIndices.get(itemId);
+                        if (!arr) {
+                            arr = [];
+                            itemPropIndices.set(itemId, arr);
+                        }
+                        for (let a = 0; a < assocCount && p < sub.end; a++) {
+                            if (largePropIdx) {
+                                arr.push(view.getUint16(p, false) & 0x7fff);
+                                p += 2;
+                            } else {
+                                arr.push(bytes[p++] & 0x7f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (exifItemIds.length === 0) return null;
+
+    let rawWidth = 0;
+    let rawHeight = 0;
+    let rotationCCW: 0 | 90 | 180 | 270 = 0;
+    let mirrorAxis: null | 0 | 1 = null;
+    if (primaryItemId >= 0) {
+        for (const idx of itemPropIndices.get(primaryItemId) || []) {
+            const p = properties[idx - 1];
+            if (!p) continue;
+            if (p.ispe) {
+                rawWidth = p.ispe.width;
+                rawHeight = p.ispe.height;
+            }
+            if (p.irot !== undefined) rotationCCW = p.irot;
+            if (p.imir !== undefined) mirrorAxis = p.imir;
+        }
+    }
+    const swapDims = rotationCCW === 90 || rotationCCW === 270;
+    const displayWidth = swapDims ? rawHeight : rawWidth;
+    const displayHeight = swapDims ? rawWidth : rawHeight;
+
+    for (const exifId of exifItemIds) {
+        const loc = ilocMap.get(exifId);
+        if (!loc || loc.extents.length === 0) continue;
+        const base = loc.constructionMethod === 1 ? idatOffset : 0;
+        let total = 0;
+        let valid = true;
+        for (const ext of loc.extents) {
+            if (ext.length <= 0 || base + ext.offset < 0 || base + ext.offset + ext.length > bytes.length) {
+                valid = false;
+                break;
+            }
+            total += ext.length;
+        }
+        if (!valid || total < 64) continue;
+
+        let payload: Uint8Array;
+        if (loc.extents.length === 1) {
+            const start = base + loc.extents[0].offset;
+            payload = bytes.subarray(start, start + loc.extents[0].length);
+        } else {
+            payload = new Uint8Array(total);
+            let dst = 0;
+            for (const ext of loc.extents) {
+                const start = base + ext.offset;
+                payload.set(bytes.subarray(start, start + ext.length), dst);
+                dst += ext.length;
+            }
+        }
+
+        // Locate embedded JPEG (SOI = FF D8 FF) inside Exif IFD1 payload and walk segments to exact EOI (FF D9).
+        for (let i = 0; i + 4 < payload.length; i++) {
+            if (payload[i] !== 0xff || payload[i + 1] !== 0xd8 || payload[i + 2] !== 0xff) continue;
+            const nextM = payload[i + 3];
+            if (nextM !== 0xe0 && nextM !== 0xe1 && nextM !== 0xdb && nextM !== 0xc0 && nextM !== 0xc4 && nextM !== 0xfe) {
+                continue;
+            }
+            let thumbW = 0;
+            let thumbH = 0;
+            let q = i + 2;
+            let eoi = -1;
+            while (q + 4 <= payload.length) {
+                if (payload[q] !== 0xff) break;
+                while (q < payload.length && payload[q] === 0xff) q++;
+                if (q >= payload.length) break;
+                const marker = payload[q++];
+                if (marker === 0xd9) {
+                    eoi = q;
+                    break;
+                }
+                if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+                if (q + 2 > payload.length) break;
+                const segLen = (payload[q] << 8) | payload[q + 1];
+                if (segLen < 2 || q + segLen > payload.length) break;
+                if ((marker === 0xc0 || marker === 0xc2) && segLen >= 7) {
+                    thumbH = (payload[q + 3] << 8) | payload[q + 4];
+                    thumbW = (payload[q + 5] << 8) | payload[q + 6];
+                }
+                q += segLen;
+                if (marker === 0xda) {
+                    // Entropy-coded scan data: advance to unstuffed FF D9 (skipping FF 00 and RST0..7).
+                    while (q + 1 < payload.length) {
+                        if (payload[q] === 0xff) {
+                            const m2 = payload[q + 1];
+                            if (m2 === 0xd9) {
+                                eoi = q + 2;
+                                break;
+                            }
+                            if (m2 === 0x00 || (m2 >= 0xd0 && m2 <= 0xd7) || m2 === 0xff) {
+                                q += 2;
+                                continue;
+                            }
+                            // Another marker inside/after scan
+                            break;
+                        }
+                        q++;
+                    }
+                    break;
+                }
+            }
+            if (eoi > i + 64 && thumbW > 0 && thumbH > 0) {
+                return {
+                    jpeg: payload.slice(i, eoi),
+                    thumbWidth: thumbW,
+                    thumbHeight: thumbH,
+                    displayWidth,
+                    displayHeight,
+                    rotationCCW,
+                    mirrorAxis
+                };
+            }
+        }
+    }
+
+    return null;
 }
 
 /* ========================================================================== *
