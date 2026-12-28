@@ -996,6 +996,23 @@ export default class HeicViewerPlugin extends Plugin {
                 this.scheduleScan(activeDocument);
             }
         }));
+        this.registerEvent(this.app.vault.on('modify', f => {
+            const lower = f.path.toLowerCase();
+            if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
+                // If a newly uploaded/synced HEIC finishes writing, re-render any embeds displaying it.
+                activeDocument.querySelectorAll('.internal-embed').forEach(el => {
+                    if (!el.instanceOf(HTMLElement)) return;
+                    const rawSrc = el.getAttribute('src');
+                    if (!rawSrc) return;
+                    const src = rawSrc.split('|')[0].trim();
+                    const resolved = this.resolveHeicFile(src);
+                    if (resolved && resolved.path === f.path) {
+                        this.processedEmbeds.delete(el);
+                        this.scheduleScan(el);
+                    }
+                });
+            }
+        }));
         this.registerDomEvent(activeDocument, 'visibilitychange', () => {
             if (activeDocument.visibilityState === 'visible') {
                 this.scheduleScan(activeDocument);
@@ -1206,7 +1223,7 @@ export default class HeicViewerPlugin extends Plugin {
         }
     }
 
-    private async readFileBinaryFast(file: TFile): Promise<ArrayBuffer> {
+    private async readFileBinaryOnce(file: TFile): Promise<ArrayBuffer> {
         // 1. Desktop: direct Node fs.promises.readFile from OS page cache (zero HTTP/IPC overhead).
         if (Platform.isDesktopApp) {
             try {
@@ -1241,6 +1258,26 @@ export default class HeicViewerPlugin extends Plugin {
             // Fall back to Obsidian's vault.readBinary.
         }
         return await this.app.vault.readBinary(file);
+    }
+
+    private async readFileBinaryFast(file: TFile): Promise<ArrayBuffer> {
+        // Guard against reading a freshly pasted/uploaded/synced HEIC mid-write (which truncates
+        // bottom-row tiles at the end of mdat and produces green stripes at the bottom of the image).
+        let buf = await this.readFileBinaryOnce(file);
+        const isFresh = Date.now() - file.stat.mtime < 5000;
+        if (isFresh && (buf.byteLength < file.stat.size || !parseHeicForWebCodecs(buf))) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                await new Promise<void>(resolve => window.setTimeout(resolve, 150));
+                const next = await this.readFileBinaryOnce(file);
+                if (next.byteLength >= buf.byteLength) {
+                    buf = next;
+                }
+                if (buf.byteLength >= file.stat.size && parseHeicForWebCodecs(buf)) {
+                    break;
+                }
+            }
+        }
+        return buf;
     }
 
     private readBinaryPrefetched(file: TFile): Promise<ArrayBuffer> {

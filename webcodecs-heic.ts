@@ -485,6 +485,12 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
             if (itemTypes.get(tid) !== 'hvc1') return null;
             const loc = ilocMap.get(tid);
             if (!loc || loc.extents.length === 0) return null;
+            const base = loc.constructionMethod === 1 ? idatOffset : 0;
+            for (const ext of loc.extents) {
+                if (ext.length <= 0 || base + ext.offset < 0 || base + ext.offset + ext.length > bytes.length) {
+                    return null;
+                }
+            }
 
             const tProps = getPropsFor(tid);
             const tHvcc = tProps.find(p => p.hvcc)?.hvcc;
@@ -513,6 +519,12 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
     } else if (primaryType === 'hvc1') {
         const loc = ilocMap.get(primaryItemId);
         if (!loc || loc.extents.length === 0 || !hvcc || rawWidth <= 0 || rawHeight <= 0) return null;
+        const base = loc.constructionMethod === 1 ? idatOffset : 0;
+        for (const ext of loc.extents) {
+            if (ext.length <= 0 || base + ext.offset < 0 || base + ext.offset + ext.length > bytes.length) {
+                return null;
+            }
+        }
         tiles.push(loc);
     } else {
         return null;
@@ -817,23 +829,38 @@ export class WebCodecsHeicDecoder {
         configKey: string,
         hvcc: Uint8Array
     ): PooledDecoderSlot | null {
-        // First: prefer an idle slot already configured with the exact same codec/dimensions/hvcC.
-        let idle = this.pool.find(
+        // First: only reuse an idle slot configured with the EXACT same codec/dimensions/hvcC.
+        // Reconfiguring an existing Android MediaCodec VideoDecoder with a different hvcC/size
+        // can leave green YUV surface artifacts on edge/bottom tiles.
+        const exact = this.pool.find(
             s => !s.busy && s.decoder.state !== 'closed' && s.configKey === configKey && sameBytes(s.hvcc, hvcc)
         );
-        // Second: any idle non-closed slot.
-        if (!idle) {
-            idle = this.pool.find(s => !s.busy && s.decoder.state !== 'closed');
-        }
-        if (idle) {
-            if (idle.idleTimer !== null) {
-                clearTimeout(idle.idleTimer);
-                idle.idleTimer = null;
+        if (exact) {
+            if (exact.idleTimer !== null) {
+                clearTimeout(exact.idleTimer);
+                exact.idleTimer = null;
             }
-            idle.busy = true;
-            return idle;
+            exact.busy = true;
+            return exact;
         }
-        // Third: create a new slot if under pool cap.
+        // Second: if pool is at capacity, evict an idle mismatched slot cleanly before creating a fresh one.
+        if (this.pool.length >= this.maxPoolSize) {
+            const mismatched = this.pool.find(s => !s.busy);
+            if (!mismatched) return null;
+            if (mismatched.idleTimer !== null) {
+                clearTimeout(mismatched.idleTimer);
+                mismatched.idleTimer = null;
+            }
+            this.pool = this.pool.filter(s => s !== mismatched);
+            if (mismatched.decoder.state !== 'closed') {
+                try {
+                    mismatched.decoder.close();
+                } catch {
+                    // Ignore close error.
+                }
+            }
+        }
+        // Third: create a clean fresh slot.
         if (this.pool.length < this.maxPoolSize) {
             return this.createPooledSlot(ctors);
         }
