@@ -713,9 +713,10 @@ export class WebCodecsHeicDecoder {
     private supportCache = new Map<string, Promise<string | null>>();
     private pool: PooledDecoderSlot[] = [];
     private waiters: Array<() => void> = [];
+    private activeDecodes = 0;
     private readonly maxPoolSize: number;
 
-    constructor(maxPoolSize = 3) {
+    constructor(maxPoolSize = 4) {
         this.maxPoolSize = Math.max(1, maxPoolSize);
     }
 
@@ -927,11 +928,23 @@ export class WebCodecsHeicDecoder {
         if (isCancelled()) return false;
 
         const configKey = `${supportedCodec}:${parsed.tileWidth}x${parsed.tileHeight}`;
-        const desiredShards = parsed.tiles.length >= 96 ? 3 : parsed.tiles.length >= 24 ? 2 : 1;
+        // Never monopolize the decoder pool:
+        // - When multiple images are decoding concurrently (or waiting), give each image 1 dedicated decoder
+        //   so 2-4 photos appear in parallel instead of strictly one after another.
+        // - When a single large photo is decoding alone, allow up to 2 parallel decoders (leaving spare slots
+        //   immediately available if a second photo arrives mid-decode).
+        this.activeDecodes++;
+        const desiredShards = (this.activeDecodes === 1 && this.waiters.length === 0 && parsed.tiles.length >= 64)
+            ? Math.min(2, Math.max(1, this.maxPoolSize - 1))
+            : 1;
         const slots = await this.acquireSlots(ctors, desiredShards, configKey, parsed.hvcc, isCancelled);
-        if (slots.length === 0) return false;
+        if (slots.length === 0) {
+            this.activeDecodes = Math.max(0, this.activeDecodes - 1);
+            return false;
+        }
 
         if (isCancelled()) {
+            this.activeDecodes = Math.max(0, this.activeDecodes - 1);
             for (const slot of slots) this.releaseSlot(slot, true);
             return false;
         }
@@ -1075,6 +1088,7 @@ export class WebCodecsHeicDecoder {
             if (results.some(r => !r)) return false;
             return decodedFrames === parsed.tiles.length;
         } finally {
+            this.activeDecodes = Math.max(0, this.activeDecodes - 1);
             ctx.restore();
         }
     }

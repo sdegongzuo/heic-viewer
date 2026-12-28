@@ -933,7 +933,7 @@ export default class HeicViewerPlugin extends Plugin {
     async onload() {
         await this.loadSettings();
         this.pool = new HeicWorkerPool();
-        this.webCodecs = new WebCodecsHeicDecoder(3);
+        this.webCodecs = new WebCodecsHeicDecoder(4);
         this.webCodecsWorker = new WebCodecsWorkerClient();
         // On mobile with WebCodecs available, skip eager WASM warmup to save RAM & startup CPU;
         // WASM still initializes automatically on-demand if any image falls back.
@@ -1306,9 +1306,13 @@ export default class HeicViewerPlugin extends Plugin {
             const colorSpace: HeicColorSpace = parsed?.colorSpace ?? 'srgb';
             const hdrTransfer: HeicHdrTransfer = parsed?.hdrTransfer ?? 'none';
 
-            // Fast path 0a: WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
-            // Keeps all tile drawImage calls off the main UI thread and returns a single ImageBitmap.
-            if (webCodecsSupported && this.webCodecsWorker.isSupported()) {
+            // On mobile Android WebView, drawing hardware VideoFrames directly onto a detached main-thread
+            // GPU <canvas> avoids the 11MB buffer copy and Worker OffscreenCanvas GPU->CPU readback.
+            // On desktop, keep WebCodecs in the worker when supported.
+            const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
+
+            // Fast path 0a: Desktop WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
+            if (webCodecsSupported && useWebCodecsWorker) {
                 const hwRes = await this.webCodecsWorker.decode(buffer, maxDimension, isCancelled);
                 if (isCancelled()) {
                     hwRes?.bitmap.close();
@@ -1338,8 +1342,8 @@ export default class HeicViewerPlugin extends Plugin {
                 }
             }
 
-            // Fast path 0b: Main-thread WebCodecs hardware HEVC decoder fallback (if Worker lacks VideoDecoder/OffscreenCanvas).
-            if (webCodecsSupported && parsed && !this.webCodecsWorker.isSupported()) {
+            // Fast path 0b: GPU-direct main-thread WebCodecs hardware decoder (default on mobile, fallback on desktop).
+            if (webCodecsSupported && parsed && !useWebCodecsWorker) {
                 const { targetW, targetH, downscaled } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, maxDimension);
                 const hwCanvas = this.createDisplayCanvas(embed, file, src, targetW, targetH, downscaled, false, key, false);
                 const hwCtx = get2DContext(hwCanvas, colorSpace);
@@ -1684,8 +1688,10 @@ export default class HeicViewerPlugin extends Plugin {
                 && this.webCodecs.isAvailable()
                 && await this.webCodecs.isConfigSupported(parsed);
 
-            // Try WebCodecs hardware decoder (worker first, then main-thread fallback) for 4K lightbox zoom-in.
-            if (webCodecsSupported && this.webCodecsWorker.isSupported()) {
+            const useWebCodecsWorker = !Platform.isMobileApp && this.webCodecsWorker.isSupported();
+
+            // Try WebCodecs hardware decoder (GPU-direct on mobile, worker on desktop) for 4K lightbox zoom-in.
+            if (webCodecsSupported && useWebCodecsWorker) {
                 const hwRes = await this.webCodecsWorker.decode(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, () => false);
                 if (hwRes) {
                     const canvas = activeDocument.createElement('canvas');
@@ -1703,7 +1709,7 @@ export default class HeicViewerPlugin extends Plugin {
                     hwRes.bitmap.close();
                 }
             }
-            if (webCodecsSupported && parsed && !this.webCodecsWorker.isSupported()) {
+            if (webCodecsSupported && parsed && !useWebCodecsWorker) {
                 const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
                 const canvas = activeDocument.createElement('canvas');
                 canvas.width = targetW;

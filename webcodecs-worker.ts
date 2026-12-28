@@ -32,7 +32,7 @@ interface WorkerScopeLike {
 }
 
 const ctxSelf: WorkerScopeLike = self as unknown as WorkerScopeLike;
-const decoder = new WebCodecsHeicDecoder(3);
+const decoder = new WebCodecsHeicDecoder(4);
 const cancelledIds = new Set<number>();
 
 function computeTargetSize(
