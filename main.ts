@@ -1379,8 +1379,10 @@ export default class HeicViewerPlugin extends Plugin {
         }
 
         const embedSize = readEmbedSize(embed);
+        // Start with a clean empty placeholder box; only show "Decoding HEIC…" if still waiting
+        // after 150ms so fast Exif/thmb previews appear directly with zero text flashes.
         const placeholder = embed.createEl('div', {
-            text: 'Loading HEIC…',
+            text: '',
             cls: 'heic-own heic-placeholder'
         });
         stylePlaceholder(placeholder, false, embedSize);
@@ -1394,13 +1396,23 @@ export default class HeicViewerPlugin extends Plugin {
             started: false
         };
 
-        // Synchronous first-screen fast path: if already inside or near the viewport,
-        // skip the IntersectionObserver round-trip and start I/O + decoding immediately.
+        const armDelayedLabel = () => {
+            window.setTimeout(() => {
+                if (placeholder.isConnected && !placeholder.textContent) {
+                    placeholder.setText('Decoding HEIC…');
+                }
+            }, 150);
+        };
+
+        // Synchronous first-screen fast path: if already inside/near viewport OR layout hasn't
+        // settled yet (0x0 right after mount), start head-peek + decode immediately without
+        // waiting 1-2 frames for IntersectionObserver.
         const rect = placeholder.getBoundingClientRect();
         const vh = activeWindow?.innerHeight || window.innerHeight || 900;
-        if (rect.height > 0 && rect.bottom >= -1000 && rect.top <= vh + 1000) {
+        const layoutPending = rect.width === 0 && rect.height === 0;
+        if (layoutPending || (rect.bottom >= -1000 && rect.top <= vh + 1000)) {
             obsEntry.started = true;
-            placeholder.setText('Decoding HEIC…');
+            armDelayedLabel();
             void this.readBinaryPrefetched(file);
             void this.renderLive(obsEntry);
             return;
@@ -1421,7 +1433,12 @@ export default class HeicViewerPlugin extends Plugin {
             if (!item || item.started) continue;
             item.started = true;
             this.intersectionObserver?.unobserve(ioEntry.target);
-            item.placeholder.setText('Decoding HEIC…');
+            const ph = item.placeholder;
+            window.setTimeout(() => {
+                if (ph.isConnected && !ph.textContent) {
+                    ph.setText('Decoding HEIC…');
+                }
+            }, 150);
 
             // Kick off disk read immediately (overlaps I/O with ongoing worker decoding).
             void this.readBinaryPrefetched(item.file);
