@@ -1,7 +1,7 @@
 {
   "id": "heic-viewer",
   "name": "HEIC Viewer",
-  "version": "1.3.12",
+  "version": "1.3.13",
   "minAppVersion": "1.2.1",
   "description": "Fast WebAssembly multi-worker HEIC/HEIF viewer for Obsidian with WebP rendering and mobile safe-area lightbox.",
   "author": "Kiara Orquera (optimized fork)",

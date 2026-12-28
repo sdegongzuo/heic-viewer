@@ -326,11 +326,14 @@ class HeicWorkerPool {
         return this.slots.length > 0;
     }
 
+    private disposed = false;
+
     warmup() {
-        // Start WASM compilation immediately on plugin load, then pre-warm multiple workers on desktop
-        // so the very first large tiled HEIC hits parallel workers without cold-start ramp-up.
-        const initialWorkers = Platform.isMobileApp ? 1 : Math.min(8, this.maxWorkers);
+        // Start off-main-thread WASM decode & compile immediately on plugin load,
+        // but only pre-warm 2 workers initially on desktop so we never contend with Obsidian startup.
+        const initialWorkers = Platform.isMobileApp ? 1 : Math.min(2, this.maxWorkers);
         void this.ensureWasmModule().then(() => {
+            if (this.disposed) return;
             while (this.slots.length < initialWorkers) {
                 try {
                     this.createSlot();
@@ -341,6 +344,27 @@ class HeicWorkerPool {
         }).catch(() => {
             // Ignore warmup failure.
         });
+    }
+
+    warmupMoreIdle() {
+        if (Platform.isMobileApp || this.disposed) return;
+        const targetWorkers = Math.min(6, this.maxWorkers);
+        const step = () => {
+            if (this.disposed || this.slots.length >= targetWorkers) return;
+            if (!this.wasmReady) {
+                void this.ensureWasmModule().then(() => scheduleIdle(step, 500)).catch(() => {});
+                return;
+            }
+            try {
+                this.createSlot();
+            } catch {
+                return;
+            }
+            if (this.slots.length < targetWorkers) {
+                scheduleIdle(step, 500);
+            }
+        };
+        scheduleIdle(step, 500);
     }
 
     inspect(fileKey: string, buffer: ArrayBuffer, getPriority: () => number): Promise<InspectResult> {
@@ -483,6 +507,7 @@ class HeicWorkerPool {
     }
 
     dispose() {
+        this.disposed = true;
         for (const slot of this.slots) {
             slot.worker.terminate();
             if (slot.currentJob) {
@@ -560,9 +585,17 @@ class HeicWorkerPool {
         if (this.wasmReady) return Promise.resolve(this.wasmModule);
         if (!this.wasmModulePromise) {
             this.wasmModulePromise = (async () => {
-                const bytes = this.ensureWasmBytes();
+                // Decode Base64 WASM off the main thread via Chromium's native data: URL fetch
+                // (avoids blocking Obsidian startup with synchronous JS atob + 1.1M byte loop).
                 try {
-                    const mod = await WebAssembly.compile(bytes);
+                    const res = await fetch('data:application/wasm;base64,' + __HEIC_WASM_BASE64__);
+                    const buf = await res.arrayBuffer();
+                    this.wasmBytes = new Uint8Array(buf);
+                } catch {
+                    this.wasmBytes = this.ensureWasmBytes();
+                }
+                try {
+                    const mod = await WebAssembly.compile(this.wasmBytes);
                     this.wasmModule = mod;
                 } catch {
                     this.wasmModule = null;
@@ -930,6 +963,9 @@ export default class HeicViewerPlugin extends Plugin {
     private mutationObserver: MutationObserver | null = null;
     private pendingScanRoots = new Set<ParentNode>();
     private scanScheduled = false;
+    private heicIndexBuilt = false;
+    private heicByPath = new Map<string, TFile>();
+    private heicByName = new Map<string, TFile[]>();
 
     async onload() {
         await this.loadSettings();
@@ -991,8 +1027,22 @@ export default class HeicViewerPlugin extends Plugin {
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleScan(activeDocument)));
         this.registerEvent(this.app.vault.on('create', f => {
-            const lower = f.path.toLowerCase();
-            if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
+            if (f instanceof TFile && this.isHeicPath(f.path)) {
+                if (this.heicIndexBuilt) this.indexHeicFile(f);
+                this.scheduleScan(activeDocument);
+            }
+        }));
+        this.registerEvent(this.app.vault.on('delete', f => {
+            if (f instanceof TFile && this.heicIndexBuilt && this.isHeicPath(f.path)) {
+                this.unindexHeicPath(f.path);
+            }
+        }));
+        this.registerEvent(this.app.vault.on('rename', (f, oldPath) => {
+            if (this.heicIndexBuilt && this.isHeicPath(oldPath)) {
+                this.unindexHeicPath(oldPath);
+            }
+            if (f instanceof TFile && this.isHeicPath(f.path)) {
+                if (this.heicIndexBuilt) this.indexHeicFile(f);
                 this.scheduleScan(activeDocument);
             }
         }));
@@ -1018,7 +1068,12 @@ export default class HeicViewerPlugin extends Plugin {
                 this.scheduleScan(activeDocument);
             }
         });
-        this.app.workspace.onLayoutReady(() => this.scheduleScan(activeDocument));
+        this.app.workspace.onLayoutReady(() => {
+            this.scheduleScan(activeDocument);
+            if (!Platform.isMobileApp) {
+                this.pool.warmupMoreIdle();
+            }
+        });
 
         // Initial scan for already-open notes.
         this.scheduleScan(activeDocument);
@@ -1048,6 +1103,9 @@ export default class HeicViewerPlugin extends Plugin {
         this.pendingEmbeds.clear();
         this.pendingFull.clear();
         this.readPrefetch.clear();
+        this.heicByPath.clear();
+        this.heicByName.clear();
+        this.heicIndexBuilt = false;
     }
 
     async loadSettings() {
@@ -1131,6 +1189,50 @@ export default class HeicViewerPlugin extends Plugin {
         return `${file.path}:${file.stat.mtime}:${file.stat.size}:${maxDimension}`;
     }
 
+    private isHeicPath(p: string): boolean {
+        const lower = p.toLowerCase();
+        return lower.endsWith('.heic') || lower.endsWith('.heif');
+    }
+
+    private ensureHeicIndex() {
+        if (this.heicIndexBuilt) return;
+        this.heicIndexBuilt = true;
+        this.heicByPath.clear();
+        this.heicByName.clear();
+        for (const f of this.app.vault.getFiles()) {
+            if (this.isHeicPath(f.path)) {
+                this.indexHeicFile(f);
+            }
+        }
+    }
+
+    private indexHeicFile(f: TFile) {
+        const lowerPath = f.path.toLowerCase();
+        this.heicByPath.set(lowerPath, f);
+        const slash = lowerPath.lastIndexOf('/');
+        const name = slash >= 0 ? lowerPath.slice(slash + 1) : lowerPath;
+        let list = this.heicByName.get(name);
+        if (!list) {
+            list = [];
+            this.heicByName.set(name, list);
+        }
+        if (!list.includes(f)) list.push(f);
+    }
+
+    private unindexHeicPath(path: string) {
+        const lowerPath = path.toLowerCase();
+        const existing = this.heicByPath.get(lowerPath);
+        this.heicByPath.delete(lowerPath);
+        const slash = lowerPath.lastIndexOf('/');
+        const name = slash >= 0 ? lowerPath.slice(slash + 1) : lowerPath;
+        const list = this.heicByName.get(name);
+        if (list) {
+            const next = list.filter(item => item !== existing && item.path.toLowerCase() !== lowerPath);
+            if (next.length > 0) this.heicByName.set(name, next);
+            else this.heicByName.delete(name);
+        }
+    }
+
     private resolveHeicFile(src: string): TFile | null {
         const activeFile = this.app.workspace.getActiveFile();
         const sourcePath = activeFile ? activeFile.path : '';
@@ -1142,12 +1244,21 @@ export default class HeicViewerPlugin extends Plugin {
         const byCleaned = this.app.metadataCache.getFirstLinkpathDest(cleaned, sourcePath);
         if (byCleaned instanceof TFile) return byCleaned;
 
+        // O(1) lookup via HEIC-only index (avoids scanning the entire vault on every embed during startup).
+        this.ensureHeicIndex();
         const lowerCleaned = cleaned.toLowerCase();
-        const files = this.app.vault.getFiles();
-        for (const f of files) {
-            const p = f.path.toLowerCase();
-            if (p === lowerCleaned || p.endsWith('/' + lowerCleaned)) {
-                return f;
+        const exact = this.heicByPath.get(lowerCleaned);
+        if (exact) return exact;
+
+        const slash = lowerCleaned.lastIndexOf('/');
+        const baseName = slash >= 0 ? lowerCleaned.slice(slash + 1) : lowerCleaned;
+        const candidates = this.heicByName.get(baseName);
+        if (candidates) {
+            for (const f of candidates) {
+                const p = f.path.toLowerCase();
+                if (p === lowerCleaned || p.endsWith('/' + lowerCleaned)) {
+                    return f;
+                }
             }
         }
         return null;
