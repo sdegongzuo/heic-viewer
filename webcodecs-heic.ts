@@ -503,7 +503,7 @@ export function parseHeicForWebCodecs(buffer: ArrayBuffer): ParsedHeicWebCodecs 
 }
 
 /* ========================================================================== *
- *  WebCodecs Hardware Decoder (with MediaCodec concurrency limit)            *
+ *  WebCodecs Hardware Decoder (reusable VideoDecoder pool + tile sharding)   *
  * ========================================================================== */
 
 interface WebCodecsVideoFrame {
@@ -522,6 +522,7 @@ interface WebCodecsVideoDecoder {
     configure(config: Record<string, unknown>): void;
     decode(chunk: unknown): void;
     flush(): Promise<void>;
+    reset?(): void;
     close(): void;
 }
 
@@ -541,6 +542,27 @@ interface WebCodecsEncodedVideoChunkCtor {
     }): unknown;
 }
 
+export interface Canvas2DContextLike {
+    imageSmoothingEnabled: boolean;
+    imageSmoothingQuality?: ImageSmoothingQuality;
+    save(): void;
+    restore(): void;
+    translate(x: number, y: number): void;
+    scale(x: number, y: number): void;
+    rotate(angle: number): void;
+    drawImage(
+        image: CanvasImageSource,
+        sx: number,
+        sy: number,
+        sw: number,
+        sh: number,
+        dx: number,
+        dy: number,
+        dw: number,
+        dh: number
+    ): void;
+}
+
 function getWebCodecsCtors(): {
     VideoDecoder: WebCodecsVideoDecoderCtor;
     EncodedVideoChunk: WebCodecsEncodedVideoChunkCtor;
@@ -553,6 +575,14 @@ function getWebCodecsCtors(): {
         return { VideoDecoder: g.VideoDecoder, EncodedVideoChunk: g.EncodedVideoChunk };
     }
     return null;
+}
+
+function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
+    if (!a || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
 }
 
 function extractTileData(bytes: Uint8Array, idatOffset: number, loc: HeicTileLocation): Uint8Array {
@@ -582,7 +612,7 @@ function extractTileData(bytes: Uint8Array, idatOffset: number, loc: HeicTileLoc
  * between adjacent grid tiles.
  */
 function applyHeifTransform(
-    ctx: CanvasRenderingContext2D,
+    ctx: Canvas2DContextLike,
     rotationCCW: 0 | 90 | 180 | 270,
     mirrorAxis: null | 0 | 1,
     targetW: number,
@@ -615,18 +645,51 @@ function applyHeifTransform(
     return { postRotW, postRotH };
 }
 
+interface PooledDecoderSlot {
+    decoder: WebCodecsVideoDecoder;
+    configKey: string | null;
+    hvcc: Uint8Array | null;
+    busy: boolean;
+    idleTimer: ReturnType<typeof setTimeout> | null;
+    onOutput: ((frame: WebCodecsVideoFrame) => void) | null;
+    onError: ((err: Error) => void) | null;
+}
+
+const DECODER_IDLE_EVICT_MS = 10000;
+const MAX_INFLIGHT_PER_DECODER = 12;
+
 export class WebCodecsHeicDecoder {
     private supportCache = new Map<string, Promise<string | null>>();
-    private activeCount = 0;
+    private pool: PooledDecoderSlot[] = [];
     private waiters: Array<() => void> = [];
-    private readonly maxConcurrent: number;
+    private readonly maxPoolSize: number;
 
-    constructor(maxConcurrent = 1) {
-        this.maxConcurrent = Math.max(1, maxConcurrent);
+    constructor(maxPoolSize = 3) {
+        this.maxPoolSize = Math.max(1, maxPoolSize);
     }
 
     isAvailable(): boolean {
         return getWebCodecsCtors() !== null;
+    }
+
+    dispose() {
+        for (const slot of this.pool) {
+            if (slot.idleTimer !== null) {
+                clearTimeout(slot.idleTimer);
+                slot.idleTimer = null;
+            }
+            slot.onOutput = null;
+            slot.onError = null;
+            if (slot.decoder.state !== 'closed') {
+                try {
+                    slot.decoder.close();
+                } catch {
+                    // Ignore close error.
+                }
+            }
+        }
+        this.pool = [];
+        this.waiters = [];
     }
 
     private resolveSupportedCodec(parsed: ParsedHeicWebCodecs): Promise<string | null> {
@@ -668,34 +731,139 @@ export class WebCodecsHeicDecoder {
         return (await this.resolveSupportedCodec(parsed)) !== null;
     }
 
-    private acquire(): Promise<void> {
-        if (this.activeCount < this.maxConcurrent) {
-            this.activeCount++;
-            return Promise.resolve();
-        }
-        return new Promise(resolve => {
-            this.waiters.push(() => {
-                this.activeCount++;
-                resolve();
-            });
+    private createPooledSlot(ctors: { VideoDecoder: WebCodecsVideoDecoderCtor }): PooledDecoderSlot {
+        const slot: PooledDecoderSlot = {
+            decoder: null as unknown as WebCodecsVideoDecoder,
+            configKey: null,
+            hvcc: null,
+            busy: true,
+            idleTimer: null,
+            onOutput: null,
+            onError: null
+        };
+        slot.decoder = new ctors.VideoDecoder({
+            output: (frame: WebCodecsVideoFrame) => {
+                if (slot.onOutput) {
+                    slot.onOutput(frame);
+                } else {
+                    frame.close();
+                }
+            },
+            error: (err: Error) => {
+                const error = err instanceof Error ? err : new Error(String(err));
+                if (slot.onError) {
+                    slot.onError(error);
+                }
+            }
         });
+        this.pool.push(slot);
+        return slot;
     }
 
-    private release() {
-        this.activeCount = Math.max(0, this.activeCount - 1);
+    private tryTakeAvailableSlot(
+        ctors: { VideoDecoder: WebCodecsVideoDecoderCtor },
+        configKey: string,
+        hvcc: Uint8Array
+    ): PooledDecoderSlot | null {
+        // First: prefer an idle slot already configured with the exact same codec/dimensions/hvcC.
+        let idle = this.pool.find(
+            s => !s.busy && s.decoder.state !== 'closed' && s.configKey === configKey && sameBytes(s.hvcc, hvcc)
+        );
+        // Second: any idle non-closed slot.
+        if (!idle) {
+            idle = this.pool.find(s => !s.busy && s.decoder.state !== 'closed');
+        }
+        if (idle) {
+            if (idle.idleTimer !== null) {
+                clearTimeout(idle.idleTimer);
+                idle.idleTimer = null;
+            }
+            idle.busy = true;
+            return idle;
+        }
+        // Third: create a new slot if under pool cap.
+        if (this.pool.length < this.maxPoolSize) {
+            return this.createPooledSlot(ctors);
+        }
+        return null;
+    }
+
+    private async acquireSlots(
+        ctors: { VideoDecoder: WebCodecsVideoDecoderCtor },
+        desiredCount: number,
+        configKey: string,
+        hvcc: Uint8Array,
+        isCancelled: () => boolean
+    ): Promise<PooledDecoderSlot[]> {
+        const count = Math.max(1, Math.min(desiredCount, this.maxPoolSize));
+        // Wait until at least 1 slot is available.
+        let first = this.tryTakeAvailableSlot(ctors, configKey, hvcc);
+        while (!first) {
+            if (isCancelled()) return [];
+            await new Promise<void>(resolve => {
+                this.waiters.push(resolve);
+            });
+            if (isCancelled()) return [];
+            first = this.tryTakeAvailableSlot(ctors, configKey, hvcc);
+        }
+
+        const acquired: PooledDecoderSlot[] = [first];
+        // Greedily grab additional free slots for parallel tile sharding without blocking/deadlocking.
+        while (acquired.length < count) {
+            const extra = this.tryTakeAvailableSlot(ctors, configKey, hvcc);
+            if (!extra) break;
+            acquired.push(extra);
+        }
+        return acquired;
+    }
+
+    private releaseSlot(slot: PooledDecoderSlot, healthy: boolean) {
+        slot.onOutput = null;
+        slot.onError = null;
+        if (slot.idleTimer !== null) {
+            clearTimeout(slot.idleTimer);
+            slot.idleTimer = null;
+        }
+
+        if (!healthy || slot.decoder.state === 'closed') {
+            this.pool = this.pool.filter(s => s !== slot);
+            if (slot.decoder.state !== 'closed') {
+                try {
+                    slot.decoder.close();
+                } catch {
+                    // Ignore close error.
+                }
+            }
+        } else {
+            slot.busy = false;
+            slot.idleTimer = setTimeout(() => {
+                if (!slot.busy) {
+                    this.pool = this.pool.filter(s => s !== slot);
+                    if (slot.decoder.state !== 'closed') {
+                        try {
+                            slot.decoder.close();
+                        } catch {
+                            // Ignore close error.
+                        }
+                    }
+                }
+            }, DECODER_IDLE_EVICT_MS);
+        }
+
         const next = this.waiters.shift();
         if (next) next();
     }
 
     /**
-     * Hardware-decodes a parsed HEIC directly onto the target canvas.
+     * Hardware-decodes a parsed HEIC directly onto the target 2D canvas (HTMLCanvasElement or OffscreenCanvas).
+     * Uses pooled VideoDecoder instances and parallel tile sharding (2-3 decoders) for large tiled photos.
      * Returns true on full success; throws on decoder failure
      * (caller should fall back to WASM on non-cancellation errors).
      */
     async decodeToCanvas(
         buffer: ArrayBuffer,
         parsed: ParsedHeicWebCodecs,
-        ctx: CanvasRenderingContext2D,
+        ctx: Canvas2DContextLike,
         targetW: number,
         targetH: number,
         isCancelled: () => boolean,
@@ -707,16 +875,18 @@ export class WebCodecsHeicDecoder {
         if (!supportedCodec) return false;
         if (isCancelled()) return false;
 
-        await this.acquire();
+        const configKey = `${supportedCodec}:${parsed.tileWidth}x${parsed.tileHeight}`;
+        const desiredShards = parsed.tiles.length >= 96 ? 3 : parsed.tiles.length >= 24 ? 2 : 1;
+        const slots = await this.acquireSlots(ctors, desiredShards, configKey, parsed.hvcc, isCancelled);
+        if (slots.length === 0) return false;
+
         if (isCancelled()) {
-            this.release();
+            for (const slot of slots) this.releaseSlot(slot, true);
             return false;
         }
 
         const bytes = new Uint8Array(buffer);
-        let decoder: WebCodecsVideoDecoder | null = null;
         let firstFrameFired = false;
-        let decodeError: Error | null = null;
         let decodedFrames = 0;
 
         ctx.save();
@@ -732,114 +902,129 @@ export class WebCodecsHeicDecoder {
         const scaleX = postRotW / parsed.rawWidth;
         const scaleY = postRotH / parsed.rawHeight;
 
-        try {
-            decoder = new ctors.VideoDecoder({
-                output: (frame: WebCodecsVideoFrame) => {
-                    try {
-                        const tileIdx = frame.timestamp;
-                        if (tileIdx >= 0 && tileIdx < parsed.tiles.length) {
-                            const ty = Math.floor(tileIdx / parsed.cols);
-                            const tx = tileIdx % parsed.cols;
-                            const srcX0 = tx * parsed.tileWidth;
-                            const srcY0 = ty * parsed.tileHeight;
-                            const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
-                            const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
-                            if (validW > 0 && validH > 0) {
-                                // Snap destination rects to integer pixels so adjacent tiles never leave sub-pixel seams.
-                                const dx0 = Math.floor(srcX0 * scaleX);
-                                const dy0 = Math.floor(srcY0 * scaleY);
-                                const dx1 = tx === parsed.cols - 1
-                                    ? postRotW
-                                    : Math.ceil((srcX0 + validW) * scaleX);
-                                const dy1 = ty === parsed.rows - 1
-                                    ? postRotH
-                                    : Math.ceil((srcY0 + validH) * scaleY);
-                                ctx.drawImage(
-                                    frame as unknown as CanvasImageSource,
-                                    0,
-                                    0,
-                                    validW,
-                                    validH,
-                                    dx0,
-                                    dy0,
-                                    Math.max(1, dx1 - dx0),
-                                    Math.max(1, dy1 - dy0)
-                                );
-                            }
-                            decodedFrames++;
-                            if (!firstFrameFired) {
-                                firstFrameFired = true;
-                                onFirstFrame?.();
-                            }
-                        }
-                    } finally {
-                        frame.close();
+        const drawFrame = (frame: WebCodecsVideoFrame) => {
+            try {
+                const tileIdx = frame.timestamp;
+                if (tileIdx >= 0 && tileIdx < parsed.tiles.length) {
+                    const ty = Math.floor(tileIdx / parsed.cols);
+                    const tx = tileIdx % parsed.cols;
+                    const srcX0 = tx * parsed.tileWidth;
+                    const srcY0 = ty * parsed.tileHeight;
+                    const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
+                    const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
+                    if (validW > 0 && validH > 0) {
+                        // Snap destination rects to integer pixels so adjacent tiles never leave sub-pixel seams.
+                        const dx0 = Math.floor(srcX0 * scaleX);
+                        const dy0 = Math.floor(srcY0 * scaleY);
+                        const dx1 = tx === parsed.cols - 1
+                            ? postRotW
+                            : Math.ceil((srcX0 + validW) * scaleX);
+                        const dy1 = ty === parsed.rows - 1
+                            ? postRotH
+                            : Math.ceil((srcY0 + validH) * scaleY);
+                        ctx.drawImage(
+                            frame as unknown as CanvasImageSource,
+                            0,
+                            0,
+                            validW,
+                            validH,
+                            dx0,
+                            dy0,
+                            Math.max(1, dx1 - dx0),
+                            Math.max(1, dy1 - dy0)
+                        );
                     }
-                },
-                error: (err: Error) => {
-                    decodeError = err instanceof Error ? err : new Error(String(err));
+                    decodedFrames++;
+                    if (!firstFrameFired) {
+                        firstFrameFired = true;
+                        onFirstFrame?.();
+                    }
                 }
-            });
-
-            decoder.configure({
-                codec: supportedCodec,
-                codedWidth: parsed.tileWidth,
-                codedHeight: parsed.tileHeight,
-                description: parsed.hvcc,
-                hardwareAcceleration: 'prefer-hardware',
-                optimizeForLatency: true
-            });
-
-            // Feed tiles with backpressure so mobile MediaCodec input queues stay saturated without flooding.
-            const MAX_INFLIGHT = 12;
-            for (let i = 0; i < parsed.tiles.length; i++) {
-                if (decodeError) throw decodeError;
-                if (isCancelled()) return false;
-
-                while (decoder.decodeQueueSize >= MAX_INFLIGHT) {
-                    if (decodeError) throw decodeError;
-                    if (isCancelled()) return false;
-                    await new Promise<void>(resolve => {
-                        let done = false;
-                        const finish = () => {
-                            if (done) return;
-                            done = true;
-                            if (decoder) decoder.ondequeue = null;
-                            resolve();
-                        };
-                        if (decoder) decoder.ondequeue = finish;
-                        setTimeout(finish, 8);
-                    });
-                }
-
-                const tileData = extractTileData(bytes, parsed.idatOffset, parsed.tiles[i]);
-                const chunk = new ctors.EncodedVideoChunk({
-                    type: 'key',
-                    timestamp: i,
-                    data: tileData
-                });
-                decoder.decode(chunk);
+            } finally {
+                frame.close();
             }
+        };
 
-            // Guard flush() with a timeout so a stalled hardware driver falls back cleanly to WASM.
-            await Promise.race([
-                decoder.flush(),
-                new Promise<never>((_, reject) =>
-                    setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000)
-                )
-            ]);
-            if (decodeError) throw decodeError;
+        const shardCount = slots.length;
+        const runShard = async (slot: PooledDecoderSlot, shardIdx: number): Promise<boolean> => {
+            let shardError: Error | null = null;
+            let healthy = false;
+
+            slot.onOutput = drawFrame;
+            slot.onError = (err: Error) => {
+                shardError = err;
+            };
+
+            try {
+                if (
+                    slot.decoder.state === 'unconfigured' ||
+                    slot.configKey !== configKey ||
+                    !sameBytes(slot.hvcc, parsed.hvcc)
+                ) {
+                    slot.decoder.configure({
+                        codec: supportedCodec,
+                        codedWidth: parsed.tileWidth,
+                        codedHeight: parsed.tileHeight,
+                        description: parsed.hvcc,
+                        hardwareAcceleration: 'prefer-hardware',
+                        optimizeForLatency: true
+                    });
+                    slot.configKey = configKey;
+                    slot.hvcc = parsed.hvcc.slice();
+                }
+
+                // Interleaved sharding balances complex vs uniform regions across hardware decoders.
+                for (let i = shardIdx; i < parsed.tiles.length; i += shardCount) {
+                    if (shardError) throw shardError;
+                    if (isCancelled()) return false;
+
+                    while (slot.decoder.decodeQueueSize >= MAX_INFLIGHT_PER_DECODER) {
+                        if (shardError) throw shardError;
+                        if (isCancelled()) return false;
+                        await new Promise<void>(resolve => {
+                            let done = false;
+                            const finish = () => {
+                                if (done) return;
+                                done = true;
+                                slot.decoder.ondequeue = null;
+                                resolve();
+                            };
+                            slot.decoder.ondequeue = finish;
+                            setTimeout(finish, 8);
+                        });
+                    }
+
+                    const tileData = extractTileData(bytes, parsed.idatOffset, parsed.tiles[i]);
+                    const chunk = new ctors.EncodedVideoChunk({
+                        type: 'key',
+                        timestamp: i,
+                        data: tileData
+                    });
+                    slot.decoder.decode(chunk);
+                }
+
+                // Guard flush() with a timeout so a stalled hardware driver falls back cleanly to WASM.
+                await Promise.race([
+                    slot.decoder.flush(),
+                    new Promise<never>((_, reject) =>
+                        setTimeout(() => reject(new Error('WebCodecs flush timeout')), 15000)
+                    )
+                ]);
+                if (shardError) throw shardError;
+                healthy = slot.decoder.state === 'configured';
+                return true;
+            } finally {
+                slot.decoder.ondequeue = null;
+                this.releaseSlot(slot, healthy);
+            }
+        };
+
+        try {
+            const results = await Promise.all(slots.map((slot, idx) => runShard(slot, idx)));
+            if (results.some(r => !r)) return false;
             return decodedFrames === parsed.tiles.length;
         } finally {
             ctx.restore();
-            if (decoder && decoder.state !== 'closed') {
-                try {
-                    decoder.close();
-                } catch {
-                    // Ignore close error.
-                }
-            }
-            this.release();
         }
     }
 }

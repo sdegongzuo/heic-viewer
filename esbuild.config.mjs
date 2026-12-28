@@ -57,7 +57,22 @@ async function build() {
 
   const workerCode = workerResult.outputFiles[0].text;
 
-  // 3. Bundle main.ts with the compiled worker string and shared WASM binary injected.
+  // 2b. Bundle lightweight WebCodecs worker (zero WASM) into an inline IIFE string.
+  const webCodecsWorkerResult = await esbuild.build({
+    entryPoints: ["webcodecs-worker.ts"],
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "iife",
+    target: "es2020",
+    minify: prod,
+    treeShaking: true,
+    logLevel: "info",
+  });
+
+  const webCodecsWorkerCode = webCodecsWorkerResult.outputFiles[0].text;
+
+  // 3. Bundle main.ts with the compiled worker strings and shared WASM binary injected.
   await esbuild.build({
     entryPoints: ["main.ts"],
     bundle: true,
@@ -85,6 +100,7 @@ async function build() {
     treeShaking: true,
     define: {
       __HEIC_WORKER_CODE__: JSON.stringify(workerCode),
+      __HEIC_WEBCODECS_WORKER_CODE__: JSON.stringify(webCodecsWorkerCode),
       __HEIC_WASM_BASE64__: JSON.stringify(wasmBase64),
     },
     outfile: "main.js",

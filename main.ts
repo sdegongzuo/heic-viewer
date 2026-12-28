@@ -2,6 +2,7 @@ import { App, Platform, Plugin, PluginSettingTab, Setting, TFile, setIcon } from
 import { WebCodecsHeicDecoder, parseHeicForWebCodecs } from './webcodecs-heic';
 
 declare const __HEIC_WORKER_CODE__: string;
+declare const __HEIC_WEBCODECS_WORKER_CODE__: string;
 declare const __HEIC_WASM_BASE64__: string;
 
 /* ========================================================================== *
@@ -724,6 +725,138 @@ class HeicWorkerPool {
 }
 
 /* ========================================================================== *
+ *  WebCodecs Worker Client (off-main-thread hardware decode + OffscreenCanvas)*
+ * ========================================================================== */
+
+interface WebCodecsWorkerSuccess {
+    bitmap: ImageBitmap;
+    width: number;
+    height: number;
+    downscaled: boolean;
+}
+
+type WebCodecsWorkerMsg =
+    | { id: number; ok: true; bitmap: ImageBitmap; width: number; height: number; downscaled: boolean }
+    | { id: number; ok: false; workerUnsupported?: boolean; unsupported?: boolean; cancelled?: boolean; error?: string };
+
+class WebCodecsWorkerClient {
+    private worker: Worker | null = null;
+    private workerUrl: string | null = null;
+    private workerSupported = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined';
+    private nextId = 1;
+    private inflight = new Map<number, {
+        resolve: (val: WebCodecsWorkerSuccess | null) => void;
+        reject: (err: Error) => void;
+    }>();
+
+    isSupported(): boolean {
+        return this.workerSupported;
+    }
+
+    private ensureWorker(): Worker | null {
+        if (!this.workerSupported) return null;
+        if (this.worker) return this.worker;
+        try {
+            if (!this.workerUrl) {
+                const blob = new Blob([__HEIC_WEBCODECS_WORKER_CODE__], { type: 'application/javascript' });
+                this.workerUrl = URL.createObjectURL(blob);
+            }
+            const w = new Worker(this.workerUrl);
+            w.addEventListener('message', (event: MessageEvent<WebCodecsWorkerMsg>) => {
+                const msg = event.data;
+                if (!msg || typeof msg.id !== 'number') return;
+                const entry = this.inflight.get(msg.id);
+                if (!entry) {
+                    if (msg.ok && msg.bitmap) msg.bitmap.close();
+                    return;
+                }
+                this.inflight.delete(msg.id);
+                if (msg.ok) {
+                    entry.resolve({
+                        bitmap: msg.bitmap,
+                        width: msg.width,
+                        height: msg.height,
+                        downscaled: msg.downscaled
+                    });
+                    return;
+                }
+                if (msg.workerUnsupported) {
+                    this.workerSupported = false;
+                    this.terminateWorker();
+                }
+                if (msg.cancelled) {
+                    entry.reject(new JobCancelledError());
+                } else {
+                    entry.resolve(null);
+                }
+            });
+            w.addEventListener('error', () => {
+                this.workerSupported = false;
+                this.terminateWorker();
+            });
+            this.worker = w;
+            return w;
+        } catch {
+            this.workerSupported = false;
+            return null;
+        }
+    }
+
+    private terminateWorker() {
+        if (this.worker) {
+            try {
+                this.worker.terminate();
+            } catch {
+                // Ignore terminate error.
+            }
+            this.worker = null;
+        }
+        for (const entry of this.inflight.values()) {
+            entry.resolve(null);
+        }
+        this.inflight.clear();
+    }
+
+    decode(
+        buffer: ArrayBuffer,
+        maxDimension: number,
+        isCancelled: () => boolean
+    ): Promise<WebCodecsWorkerSuccess | null> {
+        if (!this.workerSupported || isCancelled()) return Promise.resolve(null);
+        const worker = this.ensureWorker();
+        if (!worker) return Promise.resolve(null);
+
+        const id = this.nextId++;
+        return new Promise((resolve, reject) => {
+            this.inflight.set(id, { resolve, reject });
+            try {
+                // Transfer a copy so the caller's buffer stays intact for readPrefetch & fallback paths.
+                const copy = buffer.slice(0);
+                worker.postMessage({ type: 'decode', id, buffer: copy, maxDimension }, [copy]);
+            } catch {
+                this.inflight.delete(id);
+                resolve(null);
+            }
+        });
+    }
+
+    dispose() {
+        if (this.worker) {
+            try {
+                this.worker.postMessage({ type: 'dispose' });
+            } catch {
+                // Ignore.
+            }
+        }
+        this.terminateWorker();
+        if (this.workerUrl) {
+            URL.revokeObjectURL(this.workerUrl);
+            this.workerUrl = null;
+        }
+    }
+}
+
+/* ========================================================================== *
  *  Plugin: instant DOM observation, viewport-prioritized decoding & render   *
  * ========================================================================== */
 
@@ -741,6 +874,7 @@ export default class HeicViewerPlugin extends Plugin {
 
     private pool!: HeicWorkerPool;
     private webCodecs!: WebCodecsHeicDecoder;
+    private webCodecsWorker!: WebCodecsWorkerClient;
     private cache = new Map<string, DecodedEntry>();
     private cacheOrder: string[] = [];
     private pending = new Map<string, Promise<DecodedEntry>>();
@@ -758,7 +892,8 @@ export default class HeicViewerPlugin extends Plugin {
     async onload() {
         await this.loadSettings();
         this.pool = new HeicWorkerPool();
-        this.webCodecs = new WebCodecsHeicDecoder(2);
+        this.webCodecs = new WebCodecsHeicDecoder(3);
+        this.webCodecsWorker = new WebCodecsWorkerClient();
         // On mobile with WebCodecs available, skip eager WASM warmup to save RAM & startup CPU;
         // WASM still initializes automatically on-demand if any image falls back.
         if (!Platform.isMobileApp || !this.webCodecs.isAvailable()) {
@@ -828,6 +963,8 @@ export default class HeicViewerPlugin extends Plugin {
         this.pendingScanRoots.clear();
 
         this.pool?.dispose();
+        this.webCodecsWorker?.dispose();
+        this.webCodecs?.dispose();
         activeDocument.body.removeClass('heic-lightbox-open');
         activeDocument.querySelectorAll('.heic-lightbox').forEach(el => el.remove());
         activeDocument.getElementById('heic-lightbox-runtime-style')?.remove();
@@ -1015,12 +1152,32 @@ export default class HeicViewerPlugin extends Plugin {
         }
     }
 
+    private async readFileBinaryFast(file: TFile): Promise<ArrayBuffer> {
+        // Prefer fetch(getResourcePath) to stream raw binary directly over local asset HTTP,
+        // bypassing Capacitor's Base64 bridge in vault.readBinary on mobile.
+        try {
+            const resourceUrl = this.app.vault.getResourcePath(file);
+            if (resourceUrl) {
+                const res = await fetch(resourceUrl);
+                if (res.ok) {
+                    const buf = await res.arrayBuffer();
+                    if (buf.byteLength > 0) {
+                        return buf;
+                    }
+                }
+            }
+        } catch {
+            // Fall back to Obsidian's vault.readBinary.
+        }
+        return await this.app.vault.readBinary(file);
+    }
+
     private readBinaryPrefetched(file: TFile): Promise<ArrayBuffer> {
         const key = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const existing = this.readPrefetch.get(key);
         if (existing) return existing;
 
-        const task = this.app.vault.readBinary(file);
+        const task = this.readFileBinaryFast(file);
         this.readPrefetch.set(key, task);
         task.finally(() => {
             // Keep briefly for concurrent tile/duplicate embeds, then release reference to free RAM.
@@ -1068,9 +1225,40 @@ export default class HeicViewerPlugin extends Plugin {
             const buffer = await this.readBinaryPrefetched(file);
             if (isCancelled()) throw new JobCancelledError();
 
-            // Fast path 0: WebCodecs hardware HEVC decoder (bypasses WASM completely on supported Android/desktop devices).
-            // Draw into a detached off-DOM canvas first, then swap into the DOM in one shot so the whole image appears at once.
-            if (this.webCodecs.isAvailable()) {
+            // Fast path 0a: WebCodecs hardware HEVC decoder inside dedicated Worker + OffscreenCanvas.
+            // Keeps all tile drawImage calls off the main UI thread and returns a single ImageBitmap.
+            if (this.webCodecs.isAvailable() && this.webCodecsWorker.isSupported()) {
+                const hwRes = await this.webCodecsWorker.decode(buffer, maxDimension, isCancelled);
+                if (isCancelled()) {
+                    hwRes?.bitmap.close();
+                    throw new JobCancelledError();
+                }
+                if (hwRes) {
+                    const hwCanvas = this.createDisplayCanvas(
+                        embed,
+                        file,
+                        src,
+                        hwRes.width,
+                        hwRes.height,
+                        hwRes.downscaled,
+                        false,
+                        key,
+                        false
+                    );
+                    const hwCtx = hwCanvas.getContext('2d');
+                    if (hwCtx) {
+                        hwCtx.drawImage(hwRes.bitmap, 0, 0);
+                        hwRes.bitmap.close();
+                        hwCanvas.setAttribute('data-heic-painted', 'full');
+                        this.mountDisplayCanvas(embed, placeholder, hwCanvas);
+                        return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false);
+                    }
+                    hwRes.bitmap.close();
+                }
+            }
+
+            // Fast path 0b: Main-thread WebCodecs hardware HEVC decoder fallback (if Worker lacks VideoDecoder/OffscreenCanvas).
+            if (this.webCodecs.isAvailable() && !this.webCodecsWorker.isSupported()) {
                 const parsed = parseHeicForWebCodecs(buffer);
                 if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
                     if (isCancelled()) throw new JobCancelledError();
@@ -1368,8 +1556,26 @@ export default class HeicViewerPlugin extends Plugin {
         const task = (async () => {
             const buffer = await this.readBinaryPrefetched(file);
 
-            // Try WebCodecs hardware decoder first for 4K lightbox zoom-in.
-            if (this.webCodecs.isAvailable()) {
+            // Try WebCodecs hardware decoder (worker first, then main-thread fallback) for 4K lightbox zoom-in.
+            if (this.webCodecs.isAvailable() && this.webCodecsWorker.isSupported()) {
+                const hwRes = await this.webCodecsWorker.decode(buffer, LIGHTBOX_ZOOM_MAX_DIMENSION, () => false);
+                if (hwRes) {
+                    const canvas = activeDocument.createElement('canvas');
+                    canvas.width = hwRes.width;
+                    canvas.height = hwRes.height;
+                    const ctx = canvas.getContext('2d');
+                    if (ctx) {
+                        ctx.drawImage(hwRes.bitmap, 0, 0);
+                        hwRes.bitmap.close();
+                        const blob = await this.encodeCanvasOffMainThread(canvas, false);
+                        const fullUrl = URL.createObjectURL(blob);
+                        entry.fullUrl = fullUrl;
+                        return fullUrl;
+                    }
+                    hwRes.bitmap.close();
+                }
+            }
+            if (this.webCodecs.isAvailable() && !this.webCodecsWorker.isSupported()) {
                 const parsed = parseHeicForWebCodecs(buffer);
                 if (parsed && await this.webCodecs.isConfigSupported(parsed)) {
                     const { targetW, targetH } = computeTargetSize(parsed.displayWidth, parsed.displayHeight, LIGHTBOX_ZOOM_MAX_DIMENSION);
