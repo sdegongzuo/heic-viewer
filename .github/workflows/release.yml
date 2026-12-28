@@ -34,6 +34,7 @@ jobs:
           subject-path: |
             main.js
             styles.css
+            libheif.wasm
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
@@ -42,3 +43,4 @@ jobs:
             main.js
             manifest.json
             styles.css
+            libheif.wasm

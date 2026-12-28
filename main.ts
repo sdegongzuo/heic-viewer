@@ -8,10 +8,6 @@ import {
 
 declare const __HEIC_WORKER_CODE__: string;
 declare const __HEIC_WEBCODECS_WORKER_CODE__: string;
-declare const __HEIC_WASM_BASE64__: string;
-
-// Bind macro once so esbuild never inlines the 1.5MB Base64 WASM string twice.
-const HEIC_WASM_BASE64 = __HEIC_WASM_BASE64__;
 
 /* ========================================================================== *
  *  Settings & Constants                                                      *
@@ -109,15 +105,6 @@ function targetMaxDimensionForEmbed(embed: HTMLElement): number {
     // Bucket to multiples of 128px so similar sizes hit the same cache entry.
     const desired = Math.ceil((explicit * dpr) / 128) * 128;
     return Math.max(128, Math.min(INLINE_MAX_DIMENSION, desired));
-}
-
-function base64ToUint8Array(b64: string): Uint8Array {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-        bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
 }
 
 function get2DContext(
@@ -312,9 +299,11 @@ class HeicWorkerPool {
     private slots: WorkerSlot[] = [];
     private queue: QueuedWorkerJob[] = [];
     private nextId = 1;
+    private readonly loadWasmBytes: () => Promise<Uint8Array>;
     readonly maxWorkers: number;
 
-    constructor() {
+    constructor(loadWasmBytes: () => Promise<Uint8Array>) {
+        this.loadWasmBytes = loadWasmBytes;
         const cores = typeof navigator !== 'undefined' && navigator.hardwareConcurrency
             ? navigator.hardwareConcurrency
             : 4;
@@ -577,28 +566,15 @@ class HeicWorkerPool {
         return this.workerUrl;
     }
 
-    private ensureWasmBytes(): Uint8Array {
-        if (!this.wasmBytes) {
-            this.wasmBytes = base64ToUint8Array(HEIC_WASM_BASE64);
-        }
-        return this.wasmBytes;
-    }
-
     private ensureWasmModule(): Promise<WebAssembly.Module | null> {
         if (this.wasmReady) return Promise.resolve(this.wasmModule);
         if (!this.wasmModulePromise) {
             this.wasmModulePromise = (async () => {
-                // Decode Base64 WASM off the main thread via Chromium's native data: URL fetch
-                // (avoids blocking Obsidian startup with synchronous JS atob + 1.1M byte loop).
+                // Load external libheif.wasm binary asynchronously (keeps main.js tiny for instant startup).
+                const bytes = await this.loadWasmBytes();
+                this.wasmBytes = bytes;
                 try {
-                    const res = await fetch('data:application/wasm;base64,' + HEIC_WASM_BASE64);
-                    const buf = await res.arrayBuffer();
-                    this.wasmBytes = new Uint8Array(buf);
-                } catch {
-                    this.wasmBytes = this.ensureWasmBytes();
-                }
-                try {
-                    const mod = await WebAssembly.compile(this.wasmBytes);
+                    const mod = await WebAssembly.compile(bytes);
                     this.wasmModule = mod;
                 } catch {
                     this.wasmModule = null;
@@ -621,7 +597,10 @@ class HeicWorkerPool {
                 this.wasmModule = null;
             }
         }
-        const bytes = this.ensureWasmBytes();
+        if (!this.wasmBytes) {
+            throw new Error('libheif.wasm bytes not loaded');
+        }
+        const bytes = this.wasmBytes;
         const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
         worker.postMessage({ type: 'init', wasmBytes: copy }, [copy]);
     }
@@ -966,13 +945,65 @@ export default class HeicViewerPlugin extends Plugin {
     private mutationObserver: MutationObserver | null = null;
     private pendingScanRoots = new Set<ParentNode>();
     private scanScheduled = false;
+    private unloaded = false;
     private heicIndexBuilt = false;
     private heicByPath = new Map<string, TFile>();
     private heicByName = new Map<string, TFile[]>();
 
+    private async loadExternalWasmBytes(): Promise<Uint8Array> {
+        const pluginDir = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+        const wasmRelPath = `${pluginDir}/libheif.wasm`;
+        const adapter = this.app.vault.adapter as unknown as {
+            getFullPath?: (p: string) => string;
+            getResourcePath?: (p: string) => string;
+            readBinary: (p: string) => Promise<ArrayBuffer>;
+        };
+
+        // 1. Desktop: direct Node fs read from OS page cache (~1ms, zero IPC/Base64).
+        if (Platform.isDesktopApp && typeof adapter.getFullPath === 'function') {
+            try {
+                const fullPath = adapter.getFullPath(wasmRelPath);
+                if (fullPath) {
+                    // eslint-disable-next-line @typescript-eslint/no-var-requires
+                    const fsPromises = (require('fs') as typeof import('fs')).promises;
+                    const nodeBuf = await fsPromises.readFile(fullPath);
+                    if (nodeBuf.byteLength > 0) {
+                        return new Uint8Array(nodeBuf.buffer, nodeBuf.byteOffset, nodeBuf.byteLength);
+                    }
+                }
+            } catch {
+                // Fall through to fetch / adapter.readBinary.
+            }
+        }
+
+        // 2. Mobile & fallback: stream raw binary via local asset URL.
+        if (typeof adapter.getResourcePath === 'function') {
+            try {
+                const url = adapter.getResourcePath(wasmRelPath);
+                if (url) {
+                    const res = await fetch(url);
+                    if (res.ok) {
+                        const ab = await res.arrayBuffer();
+                        if (ab.byteLength > 0) return new Uint8Array(ab);
+                    }
+                }
+            } catch {
+                // Fall through to adapter.readBinary.
+            }
+        }
+
+        // 3. Universal Obsidian DataAdapter fallback.
+        const ab = await adapter.readBinary(wasmRelPath);
+        if (!ab || ab.byteLength === 0) {
+            throw new Error(`Missing ${wasmRelPath}`);
+        }
+        return new Uint8Array(ab);
+    }
+
     async onload() {
+        this.unloaded = false;
         await this.loadSettings();
-        this.pool = new HeicWorkerPool();
+        this.pool = new HeicWorkerPool(() => this.loadExternalWasmBytes());
         this.webCodecs = new WebCodecsHeicDecoder(4);
         this.webCodecsWorker = new WebCodecsWorkerClient();
         // On mobile with WebCodecs available, skip eager WASM warmup to save RAM & startup CPU;
@@ -996,6 +1027,7 @@ export default class HeicViewerPlugin extends Plugin {
         });
 
         // 3. Live Preview / Canvas / Thino / dynamic DOM: MutationObserver batched to animation frame.
+        // Attached inside onLayoutReady so we don't scan hundreds of unrelated workspace DOM nodes during startup.
         this.mutationObserver = new MutationObserver(mutations => {
             for (const m of mutations) {
                 if (m.type === 'attributes') {
@@ -1017,12 +1049,6 @@ export default class HeicViewerPlugin extends Plugin {
                     }
                 }
             }
-        });
-        this.mutationObserver.observe(activeDocument.body, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            attributeFilter: ['src']
         });
 
         // 4. Event-driven vault/workspace/visibility triggers (no idle polling interval).
@@ -1072,17 +1098,22 @@ export default class HeicViewerPlugin extends Plugin {
             }
         });
         this.app.workspace.onLayoutReady(() => {
+            if (this.unloaded) return;
+            this.mutationObserver?.observe(activeDocument.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['src']
+            });
             this.scheduleScan(activeDocument);
             if (!Platform.isMobileApp) {
                 this.pool.warmupMoreIdle();
             }
         });
-
-        // Initial scan for already-open notes.
-        this.scheduleScan(activeDocument);
     }
 
     onunload() {
+        this.unloaded = true;
         this.mutationObserver?.disconnect();
         this.mutationObserver = null;
         this.intersectionObserver?.disconnect();

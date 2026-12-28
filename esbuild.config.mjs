@@ -22,7 +22,8 @@ async function build() {
 
   console.log(`[heic-viewer] Using ${useSimd ? "SIMD128" : "baseline"} libheif WASM: ${path.relative(process.cwd(), wasmPath)}`);
 
-  const wasmBase64 = fs.readFileSync(wasmPath).toString("base64");
+  // Emit libheif.wasm alongside main.js so Obsidian doesn't parse a 1.5MB Base64 string at startup.
+  fs.copyFileSync(wasmPath, path.resolve("libheif.wasm"));
 
   // 2. Bundle worker.ts (uses libheif.js glue without embedded base64 WASM) into a compact inline IIFE string.
   const libheifAndNodeStubsPlugin = {
@@ -101,7 +102,6 @@ async function build() {
     define: {
       __HEIC_WORKER_CODE__: JSON.stringify(workerCode),
       __HEIC_WEBCODECS_WORKER_CODE__: JSON.stringify(webCodecsWorkerCode),
-      __HEIC_WASM_BASE64__: JSON.stringify(wasmBase64),
     },
     outfile: "main.js",
   });
