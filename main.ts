@@ -934,6 +934,7 @@ export default class HeicViewerPlugin extends Plugin {
     private cache = new Map<string, DecodedEntry>();
     private cacheOrder: string[] = [];
     private totalCacheBytes = 0;
+    private readyCanvas = new Map<string, { canvas: HTMLCanvasElement; width: number; height: number; downscaled: boolean; hasAlpha: boolean }>();
     private pending = new Map<string, Promise<DecodedEntry>>();
     private pendingEmbeds = new Map<string, Set<HTMLElement>>();
     private pendingFull = new Map<string, Promise<string>>();
@@ -1136,6 +1137,7 @@ export default class HeicViewerPlugin extends Plugin {
         this.cache.clear();
         this.cacheOrder = [];
         this.totalCacheBytes = 0;
+        this.readyCanvas.clear();
         this.pending.clear();
         this.pendingEmbeds.clear();
         this.pendingFull.clear();
@@ -1226,6 +1228,24 @@ export default class HeicViewerPlugin extends Plugin {
         return `${file.path}:${file.stat.mtime}:${file.stat.size}:${maxDimension}`;
     }
 
+    private findCachedEntry(file: TFile, maxDimension: number): { key: string; entry: DecodedEntry } | null {
+        const exactKey = this.cacheKey(file, maxDimension);
+        const exact = this.cache.get(exactKey);
+        if (exact) return { key: exactKey, entry: exact };
+
+        // Reuse any already-cached entry for the exact same file version that has >= requested resolution
+        // (avoids re-decoding when switching between Knomo/Thino full-width and Diary resized embeds).
+        const prefix = `${file.path}:${file.stat.mtime}:${file.stat.size}:`;
+        for (const [k, entry] of this.cache.entries()) {
+            if (!k.startsWith(prefix)) continue;
+            const cachedDim = Number(k.slice(prefix.length));
+            if (cachedDim >= maxDimension) {
+                return { key: k, entry };
+            }
+        }
+        return null;
+    }
+
     private isHeicPath(p: string): boolean {
         const lower = p.toLowerCase();
         return lower.endsWith('.heic') || lower.endsWith('.heif');
@@ -1313,11 +1333,25 @@ export default class HeicViewerPlugin extends Plugin {
 
         const maxDim = targetMaxDimensionForEmbed(embed);
         const key = this.cacheKey(file, maxDim);
-        const cached = this.cache.get(key);
-        if (cached) {
-            this.remember(key, cached);
-            this.showCachedImage(embed, file, cached, src);
+        const cachedHit = this.findCachedEntry(file, maxDim);
+        if (cachedHit) {
+            this.remember(cachedHit.key, cachedHit.entry);
+            this.showCachedImage(embed, file, cachedHit.entry, src);
             return;
+        }
+
+        // Instant zero-flash handoff if CodeMirror 6 (Live Preview) recreated this embed DOM node
+        // right after decode finished while idle JPEG cache encoding is still pending.
+        const ready = this.readyCanvas.get(key);
+        if (ready) {
+            const clone = this.createDisplayCanvas(embed, file, src, ready.width, ready.height, ready.downscaled, ready.hasAlpha, key, true);
+            const cloneCtx = clone.getContext('2d');
+            if (cloneCtx) {
+                cloneCtx.drawImage(ready.canvas, 0, 0);
+                clone.setAttribute('data-heic-painted', 'full');
+                return;
+            }
+            clone.remove();
         }
 
         const embedSize = readEmbedSize(embed);
@@ -1573,12 +1607,23 @@ export default class HeicViewerPlugin extends Plugin {
         const key = this.cacheKey(file, maxDimension);
 
         // If another embed of the same file already finished or is in flight, share it.
-        const cached = this.cache.get(key);
-        if (cached) {
+        const cachedHit = this.findCachedEntry(file, maxDimension);
+        if (cachedHit) {
             placeholder.remove();
-            this.remember(key, cached);
-            this.showCachedImage(embed, file, cached, src);
+            this.remember(cachedHit.key, cachedHit.entry);
+            this.showCachedImage(embed, file, cachedHit.entry, src);
             return;
+        }
+        const ready = this.readyCanvas.get(key);
+        if (ready) {
+            const clone = this.createDisplayCanvas(embed, file, src, ready.width, ready.height, ready.downscaled, ready.hasAlpha, key, false);
+            const cloneCtx = clone.getContext('2d');
+            if (cloneCtx) {
+                cloneCtx.drawImage(ready.canvas, 0, 0);
+                clone.setAttribute('data-heic-painted', 'full');
+                this.mountDisplayCanvas(embed, placeholder, clone);
+                return;
+            }
         }
         const inFlight = this.pending.get(key);
         if (inFlight) {
@@ -1618,9 +1663,25 @@ export default class HeicViewerPlugin extends Plugin {
             }
             return best;
         };
+        let detachedSince = 0;
         const isCancelled = () => {
+            let anyConnected = false;
             for (const w of watchers) {
-                if (!isElementFarOutOfView(w)) return false;
+                if (w.isConnected) {
+                    anyConnected = true;
+                    detachedSince = 0;
+                    if (!isElementFarOutOfView(w)) return false;
+                }
+            }
+            if (!anyConnected) {
+                // Grace period for transient CodeMirror 6 (Live Preview) DOM widget recycles
+                // triggered when an earlier image mounts and shifts document height.
+                const now = Date.now();
+                if (detachedSince === 0) {
+                    detachedSince = now;
+                    return false;
+                }
+                return now - detachedSince > 400;
             }
             return true;
         };
@@ -1628,8 +1689,15 @@ export default class HeicViewerPlugin extends Plugin {
         const fileKey = `${file.path}:${file.stat.mtime}:${file.stat.size}`;
         const previewRef: { el: HTMLCanvasElement | null; fullMounted: boolean } = { el: null, fullMounted: false };
 
-        const mountFinalCanvas = (finalCanvas: HTMLCanvasElement) => {
+        const mountFinalCanvas = (
+            finalCanvas: HTMLCanvasElement,
+            width: number,
+            height: number,
+            downscaled: boolean,
+            hasAlpha: boolean
+        ) => {
             previewRef.fullMounted = true;
+            this.readyCanvas.set(key, { canvas: finalCanvas, width, height, downscaled, hasAlpha });
             const targetToReplace = previewRef.el && previewRef.el.isConnected ? previewRef.el : placeholder;
             this.mountDisplayCanvas(embed, targetToReplace, finalCanvas);
             if (previewRef.el && previewRef.el.isConnected && previewRef.el !== finalCanvas) {
@@ -1703,7 +1771,7 @@ export default class HeicViewerPlugin extends Plugin {
                         hwCtx.drawImage(hwRes.bitmap, 0, 0);
                         hwRes.bitmap.close();
                         hwCanvas.setAttribute('data-heic-painted', 'full');
-                        mountFinalCanvas(hwCanvas);
+                        mountFinalCanvas(hwCanvas, hwRes.width, hwRes.height, hwRes.downscaled, false);
                         return await this.finalizeCanvasToCache(hwCanvas, key, hwRes.width, hwRes.height, hwRes.downscaled, false);
                     }
                     hwRes.bitmap.close();
@@ -1751,7 +1819,7 @@ export default class HeicViewerPlugin extends Plugin {
                         }
                         if (hwOk) {
                             hwCanvas.setAttribute('data-heic-painted', 'full');
-                            mountFinalCanvas(hwCanvas);
+                            mountFinalCanvas(hwCanvas, targetW, targetH, downscaled, false);
                             return await this.finalizeCanvasToCache(hwCanvas, key, targetW, targetH, downscaled, false);
                         }
                     } catch (err) {
@@ -1856,7 +1924,7 @@ export default class HeicViewerPlugin extends Plugin {
                         colorSpace
                     );
                     canvas.setAttribute('data-heic-painted', 'full');
-                    mountFinalCanvas(canvas);
+                    mountFinalCanvas(canvas, targetW, targetH, downscaled, info.hasAlpha);
                     tiledSuccess = true;
                 } catch (err) {
                     if (err instanceof JobCancelledError) throw err;
@@ -1878,7 +1946,7 @@ export default class HeicViewerPlugin extends Plugin {
                 );
                 this.drawOutputToCanvas(ctx, out, targetW, targetH);
                 canvas.setAttribute('data-heic-painted', 'full');
-                mountFinalCanvas(canvas);
+                mountFinalCanvas(canvas, targetW, targetH, downscaled, info.hasAlpha);
             }
 
             // Encode to compact JPEG (opaque) or WebP (alpha) off-main-thread in idle time for in-memory LRU cache.
@@ -2004,9 +2072,13 @@ export default class HeicViewerPlugin extends Plugin {
                             inlineBytes: estimateCachedEntryBytes(blob.size, width, height)
                         };
                         this.remember(cacheKey, entry);
+                        this.readyCanvas.delete(cacheKey);
                         resolve(entry);
                     })
-                    .catch(err => reject(err instanceof Error ? err : new Error(String(err))));
+                    .catch(err => {
+                        this.readyCanvas.delete(cacheKey);
+                        reject(err instanceof Error ? err : new Error(String(err)));
+                    });
             }, 250);
         });
     }
