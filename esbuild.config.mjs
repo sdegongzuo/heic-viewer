@@ -1,11 +1,31 @@
 import esbuild from "esbuild";
+import fs from "fs";
+import path from "path";
 import process from "process";
 import { builtinModules } from "module";
 
 const prod = (process.argv[2] === "production");
 
 async function build() {
-  // 1. Bundle worker.ts (with libheif-js/wasm-bundle) into a single inline IIFE string.
+  // 1. Read raw libheif.wasm once so main.ts can WebAssembly.compile() once and share the module across all workers.
+  const wasmPath = path.resolve("node_modules/libheif-js/libheif-wasm/libheif.wasm");
+  const wasmBase64 = fs.readFileSync(wasmPath).toString("base64");
+
+  // 2. Bundle worker.ts (uses libheif.js glue without embedded base64 WASM) into a compact inline IIFE string.
+  const emptyNodeBuiltinsPlugin = {
+    name: "empty-node-builtins",
+    setup(build) {
+      build.onResolve({ filter: /^(fs|path|crypto|url)$/ }, (args) => ({
+        path: args.path,
+        namespace: "empty-node-builtin",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "empty-node-builtin" }, () => ({
+        contents: "module.exports = {};",
+        loader: "js",
+      }));
+    },
+  };
+
   const workerResult = await esbuild.build({
     entryPoints: ["worker.ts"],
     bundle: true,
@@ -15,12 +35,13 @@ async function build() {
     target: "es2020",
     minify: prod,
     treeShaking: true,
+    plugins: [emptyNodeBuiltinsPlugin],
     logLevel: "info",
   });
 
   const workerCode = workerResult.outputFiles[0].text;
 
-  // 2. Bundle main.ts with the compiled worker string injected as __HEIC_WORKER_CODE__.
+  // 3. Bundle main.ts with the compiled worker string and shared WASM binary injected.
   await esbuild.build({
     entryPoints: ["main.ts"],
     bundle: true,
@@ -48,9 +69,13 @@ async function build() {
     treeShaking: true,
     define: {
       __HEIC_WORKER_CODE__: JSON.stringify(workerCode),
+      __HEIC_WASM_BASE64__: JSON.stringify(wasmBase64),
     },
     outfile: "main.js",
   });
 }
 
-build().catch(() => process.exit(1));
+build().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
