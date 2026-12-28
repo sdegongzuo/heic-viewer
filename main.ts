@@ -935,6 +935,7 @@ export default class HeicViewerPlugin extends Plugin {
     private cacheOrder: string[] = [];
     private totalCacheBytes = 0;
     private readyCanvas = new Map<string, { canvas: HTMLCanvasElement; width: number; height: number; downscaled: boolean; hasAlpha: boolean }>();
+    private readyPreview = new Map<string, { canvas: HTMLCanvasElement; width: number; height: number }>();
     private pending = new Map<string, Promise<DecodedEntry>>();
     private pendingEmbeds = new Map<string, Set<HTMLElement>>();
     private pendingFull = new Map<string, Promise<string>>();
@@ -1138,6 +1139,7 @@ export default class HeicViewerPlugin extends Plugin {
         this.cacheOrder = [];
         this.totalCacheBytes = 0;
         this.readyCanvas.clear();
+        this.readyPreview.clear();
         this.pending.clear();
         this.pendingEmbeds.clear();
         this.pendingFull.clear();
@@ -1352,6 +1354,28 @@ export default class HeicViewerPlugin extends Plugin {
                 return;
             }
             clone.remove();
+        }
+
+        // If full decode is still in-flight and an Exif/thmb preview already painted before
+        // CodeMirror 6 recycled this DOM node, reuse that preview canvas instead of flashing "Decoding HEIC…".
+        const prev = this.readyPreview.get(key);
+        if (prev && this.pending.has(key)) {
+            const previewClone = this.createDisplayCanvas(embed, file, src, prev.width, prev.height, true, false, key, true);
+            const previewCtx = previewClone.getContext('2d');
+            if (previewCtx) {
+                previewCtx.drawImage(prev.canvas, 0, 0);
+                const obsEntry: ObservedEmbed = {
+                    embed,
+                    file,
+                    src,
+                    placeholder: previewClone,
+                    maxDimension: maxDim,
+                    started: true
+                };
+                void this.renderLive(obsEntry);
+                return;
+            }
+            previewClone.remove();
         }
 
         const embedSize = readEmbedSize(embed);
@@ -1578,6 +1602,7 @@ export default class HeicViewerPlugin extends Plugin {
         bmp.close();
 
         previewRef.el = preview;
+        this.readyPreview.set(cacheKey, { canvas: preview, width: targetW, height: targetH });
         this.mountDisplayCanvas(embed, placeholder, preview);
         return true;
     }
@@ -1799,6 +1824,7 @@ export default class HeicViewerPlugin extends Plugin {
                             ).then(ok => {
                                 if (ok && !previewRef.fullMounted && !previewRef.el && !isCancelled() && embed.isConnected) {
                                     previewRef.el = preview;
+                                    this.readyPreview.set(key, { canvas: preview, width: targetW, height: targetH });
                                     this.mountDisplayCanvas(embed, placeholder, preview);
                                 }
                             }).catch(() => {});
@@ -1900,6 +1926,7 @@ export default class HeicViewerPlugin extends Plugin {
                             }
                             this.drawOutputToCanvas(previewCtx, thumbOut, targetW, targetH);
                             previewRef.el = preview;
+                            this.readyPreview.set(key, { canvas: preview, width: targetW, height: targetH });
                             this.mountDisplayCanvas(embed, placeholder, preview);
                         }).catch(() => {});
                     }
@@ -1957,6 +1984,7 @@ export default class HeicViewerPlugin extends Plugin {
         this.pending.set(key, task);
         task.finally(() => {
             previewRef.fullMounted = true;
+            this.readyPreview.delete(key);
             this.pending.delete(key);
             this.pendingEmbeds.delete(key);
         });
