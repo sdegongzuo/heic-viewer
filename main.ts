@@ -1018,7 +1018,7 @@ export default class HeicViewerPlugin extends Plugin {
         this.unloaded = false;
         await this.loadSettings();
         this.pool = new HeicWorkerPool(() => this.loadExternalWasmBytes());
-        this.webCodecs = new WebCodecsHeicDecoder(4);
+        this.webCodecs = new WebCodecsHeicDecoder(Platform.isMobileApp ? 2 : 4);
         this.webCodecsWorker = new WebCodecsWorkerClient();
         // On mobile with WebCodecs available, skip eager WASM warmup to save RAM & startup CPU;
         // WASM still initializes automatically on-demand if any image falls back.

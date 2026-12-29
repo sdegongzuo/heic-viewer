@@ -1056,7 +1056,38 @@ function applyHeifTransform(
     return { postRotW, postRotH };
 }
 
-const MAX_INFLIGHT_PER_DECODER = 4;
+// Keep at most 2 live VideoFrames in flight across MediaCodec + GPU/AImageReader at any
+// time, strictly below Chromium Android ImageReaderGLOwner's max_images = 3 limit so
+// AImageReader never returns AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED (frozen/repeated tiles).
+const MAX_GPU_INFLIGHT = 2;
+// Allow a 3rd prefill chunk ONLY if a decoder has not produced its very first frame after
+// 20ms (for codecs that buffer 2 frames before emitting frame 0); steady state stays <= 2.
+const MAX_INITIAL_PREFILL = 3;
+const INITIAL_PREFILL_UNLOCK_MS = 20;
+const FENCE_POLL_FALLBACK_MS = 25;
+
+// Zero-clamp macrotask yielder (MessageChannel avoids Chromium's 4ms nested setTimeout clamp)
+// so non-blocking WebGL2 fenceSync checks observe GPU IPC completions in sub-millisecond time.
+let sharedMacrotaskChannel: MessageChannel | null = null;
+const macrotaskQueue: Array<() => void> = [];
+
+function yieldMacrotask(): Promise<void> {
+    return new Promise(resolve => {
+        if (typeof MessageChannel === 'function') {
+            if (!sharedMacrotaskChannel) {
+                sharedMacrotaskChannel = new MessageChannel();
+                sharedMacrotaskChannel.port1.onmessage = () => {
+                    const cb = macrotaskQueue.shift();
+                    if (cb) cb();
+                };
+            }
+            macrotaskQueue.push(resolve);
+            sharedMacrotaskChannel.port2.postMessage(null);
+        } else {
+            setTimeout(resolve, 0);
+        }
+    });
+}
 
 /**
  * Maps a normalized pre-transform image coordinate (px, py in [0, 1], Y-down)
@@ -1327,10 +1358,10 @@ void main() {
         py1: number,
         rotationCCW: 0 | 90 | 180 | 270,
         mirrorAxis: null | 0 | 1
-    ): boolean {
+    ): { ok: boolean; sync: WebGLSync | null } {
         const gl = this.gl;
         if (!gl || !this.program || !this.vbo || !this.tileTex || this.broken || gl.isContextLost()) {
-            return false;
+            return { ok: false, sync: null };
         }
 
         this.applyColorSpace(gl, colorSpace);
@@ -1352,14 +1383,14 @@ void main() {
             );
         } catch {
             this.broken = true;
-            return false;
+            return { ok: false, sync: null };
         }
 
         if (!this.verifiedUpload) {
             const err = gl.getError();
             if (err !== gl.NO_ERROR) {
                 this.broken = true;
-                return false;
+                return { ok: false, sync: null };
             }
             this.verifiedUpload = true;
         }
@@ -1389,7 +1420,52 @@ void main() {
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, q);
         if (this.uUvMaxLoc) gl.uniform2f(this.uUvMaxLoc, uClamp, vClamp);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        // Insert a GPU completion fence and immediately flush the WebGL command buffer to the
+        // GPU process so texImage2D + drawArrays execute right away and VideoFrame.close() is
+        // deferred until the GPU signals completion (keeping AImageReader < max_images = 3).
+        const sync = typeof gl.fenceSync === 'function'
+            ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+            : null;
+        gl.flush();
+        return { ok: true, sync };
+    }
+
+    isSyncSignaled(sync: WebGLSync | null): boolean {
+        if (!sync) return true;
+        const gl = this.gl;
+        if (!gl || gl.isContextLost()) return true;
+        if (typeof gl.clientWaitSync === 'function') {
+            const status = gl.clientWaitSync(sync, 0, 0);
+            return status !== gl.TIMEOUT_EXPIRED;
+        }
+        if (typeof gl.getSyncParameter === 'function') {
+            return gl.getSyncParameter(sync, gl.SYNC_STATUS) === gl.SIGNALED;
+        }
         return true;
+    }
+
+    deleteSync(sync: WebGLSync | null) {
+        if (!sync || !this.gl || this.gl.isContextLost()) return;
+        try {
+            this.gl.deleteSync?.(sync);
+        } catch {
+            // Ignore cleanup errors.
+        }
+    }
+
+    finish() {
+        if (!this.gl || this.gl.isContextLost()) return;
+        try {
+            this.gl.finish();
+        } catch {
+            // Ignore finish errors.
+        }
+    }
+
+    hasError(): boolean {
+        if (!this.gl || this.gl.isContextLost()) return true;
+        return this.gl.getError() !== this.gl.NO_ERROR;
     }
 
     presentToCanvas2D(
@@ -1782,58 +1858,117 @@ export class WebCodecsHeicDecoder {
         let glFailed = false;
         let decodedFrames = 0;
 
+        // Frames currently being sampled/drawn on the GPU. Each VideoFrame stays alive until
+        // its WebGL2 fenceSync signals completion, then closes to release its AImageReader slot.
+        // Keeping inFlightGpu.length + decodeQueueSize <= 2 (strictly below Chromium Android's
+        // ImageReaderGLOwner max_images = 3) makes AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED
+        // (repeated/frozen bottom tiles) mathematically impossible without CPU stalls.
+        const inFlightGpu: Array<{ frame: WebCodecsVideoFrame; sync: WebGLSync | null }> = [];
+
+        const closeInFlightItem = (item: { frame: WebCodecsVideoFrame; sync: WebGLSync | null }) => {
+            this.glCompositor.deleteSync(item.sync);
+            try {
+                item.frame.close();
+            } catch {
+                // Ignore close error.
+            }
+        };
+
+        const drainInFlightGpu = (forceFinish = false) => {
+            if (inFlightGpu.length === 0) return;
+            if (forceFinish) {
+                this.glCompositor.finish();
+                while (inFlightGpu.length > 0) {
+                    closeInFlightItem(inFlightGpu.shift()!);
+                }
+                return;
+            }
+            while (inFlightGpu.length > 0 && this.glCompositor.isSyncSignaled(inFlightGpu[0].sync)) {
+                closeInFlightItem(inFlightGpu.shift()!);
+            }
+        };
+
+        const waitForOldestFence = async (targetLen: number) => {
+            const startedAt = Date.now();
+            while (inFlightGpu.length > targetLen) {
+                drainInFlightGpu(false);
+                if (inFlightGpu.length <= targetLen) return;
+                if (decodeError || glFailed || isCancelled()) return;
+                if (Date.now() - startedAt >= FENCE_POLL_FALLBACK_MS) {
+                    drainInFlightGpu(true);
+                    return;
+                }
+                await yieldMacrotask();
+            }
+        };
+
         try {
             decoder = new ctors.VideoDecoder({
                 output: (frame: WebCodecsVideoFrame) => {
-                    try {
-                        if (glFailed || isCancelled()) return;
-                        const tileIdx = frame.timestamp;
-                        if (tileIdx >= 0 && tileIdx < parsed.tiles.length) {
-                            const ty = Math.floor(tileIdx / parsed.cols);
-                            const tx = tileIdx % parsed.cols;
-                            const srcX0 = tx * parsed.tileWidth;
-                            const srcY0 = ty * parsed.tileHeight;
-                            const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
-                            const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
-                            if (validW > 0 && validH > 0) {
-                                const dx0 = Math.floor(srcX0 * scaleX);
-                                const dy0 = Math.floor(srcY0 * scaleY);
-                                const dx1 = tx === parsed.cols - 1
-                                    ? postRotW
-                                    : Math.ceil((srcX0 + validW) * scaleX);
-                                const dy1 = ty === parsed.rows - 1
-                                    ? postRotH
-                                    : Math.ceil((srcY0 + validH) * scaleY);
-                                const ok = this.glCompositor.drawVideoFrameTile(
-                                    glTarget,
-                                    frame,
-                                    parsed.colorSpace,
-                                    validW,
-                                    validH,
-                                    dx0 / postRotW,
-                                    dy0 / postRotH,
-                                    Math.max(dx0 + 1, dx1) / postRotW,
-                                    Math.max(dy0 + 1, dy1) / postRotH,
-                                    parsed.rotationCCW,
-                                    parsed.mirrorAxis
-                                );
-                                if (!ok) {
-                                    glFailed = true;
-                                    return;
-                                }
-                            }
-                            decodedFrames++;
-                            if (!firstFrameFired) {
-                                firstFrameFired = true;
-                                onFirstFrame?.();
-                            }
+                    if (glFailed || isCancelled()) {
+                        try { frame.close(); } catch { /* ignore */ }
+                        return;
+                    }
+                    const tileIdx = frame.timestamp;
+                    if (tileIdx < 0 || tileIdx >= parsed.tiles.length) {
+                        try { frame.close(); } catch { /* ignore */ }
+                        return;
+                    }
+
+                    // Release any GPU-completed frames first. If MediaCodec delivered a burst of
+                    // frames within one macrotask and 2 frames are still pending on GPU, finish
+                    // them before uploading frame #3 so AImageReader never reaches max_images = 3.
+                    drainInFlightGpu(false);
+                    if (inFlightGpu.length >= MAX_GPU_INFLIGHT) {
+                        drainInFlightGpu(true);
+                    }
+
+                    const ty = Math.floor(tileIdx / parsed.cols);
+                    const tx = tileIdx % parsed.cols;
+                    const srcX0 = tx * parsed.tileWidth;
+                    const srcY0 = ty * parsed.tileHeight;
+                    const validW = Math.min(parsed.tileWidth, parsed.rawWidth - srcX0);
+                    const validH = Math.min(parsed.tileHeight, parsed.rawHeight - srcY0);
+                    if (validW > 0 && validH > 0) {
+                        const dx0 = Math.floor(srcX0 * scaleX);
+                        const dy0 = Math.floor(srcY0 * scaleY);
+                        const dx1 = tx === parsed.cols - 1
+                            ? postRotW
+                            : Math.ceil((srcX0 + validW) * scaleX);
+                        const dy1 = ty === parsed.rows - 1
+                            ? postRotH
+                            : Math.ceil((srcY0 + validH) * scaleY);
+                        const res = this.glCompositor.drawVideoFrameTile(
+                            glTarget,
+                            frame,
+                            parsed.colorSpace,
+                            validW,
+                            validH,
+                            dx0 / postRotW,
+                            dy0 / postRotH,
+                            Math.max(dx0 + 1, dx1) / postRotW,
+                            Math.max(dy0 + 1, dy1) / postRotH,
+                            parsed.rotationCCW,
+                            parsed.mirrorAxis
+                        );
+                        if (!res.ok) {
+                            glFailed = true;
+                            try { frame.close(); } catch { /* ignore */ }
+                            return;
                         }
-                    } finally {
-                        try {
-                            frame.close();
-                        } catch {
-                            // Ignore close error.
+                        if (res.sync) {
+                            inFlightGpu.push({ frame, sync: res.sync });
+                        } else {
+                            this.glCompositor.finish();
+                            try { frame.close(); } catch { /* ignore */ }
                         }
+                    } else {
+                        try { frame.close(); } catch { /* ignore */ }
+                    }
+                    decodedFrames++;
+                    if (!firstFrameFired) {
+                        firstFrameFired = true;
+                        onFirstFrame?.();
                     }
                 },
                 error: (err: Error) => {
@@ -1854,20 +1989,53 @@ export class WebCodecsHeicDecoder {
                 if (decodeError) throw decodeError;
                 if (glFailed || isCancelled()) return false;
 
-                while (decoder.decodeQueueSize >= MAX_INFLIGHT_PER_DECODER) {
+                drainInFlightGpu(false);
+
+                // Strictly enforce decodeQueueSize + inFlightGpu.length <= MAX_GPU_INFLIGHT (2)
+                // so MediaCodec + AImageReader can never hold 3 live frames simultaneously.
+                // Only if the very first frame hasn't arrived after INITIAL_PREFILL_UNLOCK_MS
+                // do we allow a 3rd prefill chunk (deadlock guard for high-reorder decoders).
+                let waitStart = 0;
+                let prefillCap = MAX_GPU_INFLIGHT;
+                while (
+                    inFlightGpu.length >= MAX_GPU_INFLIGHT ||
+                    decoder.decodeQueueSize + inFlightGpu.length >= prefillCap
+                ) {
                     if (decodeError) throw decodeError;
                     if (glFailed || isCancelled()) return false;
-                    await new Promise<void>(resolve => {
-                        let done = false;
-                        const finish = () => {
-                            if (done) return;
-                            done = true;
-                            if (decoder) decoder.ondequeue = null;
-                            resolve();
-                        };
-                        if (decoder) decoder.ondequeue = finish;
-                        setTimeout(finish, 8);
-                    });
+
+                    if (inFlightGpu.length > 0) {
+                        if (waitStart === 0) waitStart = Date.now();
+                        if (Date.now() - waitStart >= FENCE_POLL_FALLBACK_MS) {
+                            drainInFlightGpu(true);
+                            waitStart = 0;
+                            continue;
+                        }
+                        await yieldMacrotask();
+                        drainInFlightGpu(false);
+                    } else {
+                        if (waitStart === 0) waitStart = Date.now();
+                        if (
+                            decodedFrames === 0 &&
+                            prefillCap < MAX_INITIAL_PREFILL &&
+                            Date.now() - waitStart >= INITIAL_PREFILL_UNLOCK_MS
+                        ) {
+                            prefillCap = MAX_INITIAL_PREFILL;
+                            continue;
+                        }
+                        await new Promise<void>(resolve => {
+                            let done = false;
+                            const finish = () => {
+                                if (done) return;
+                                done = true;
+                                if (decoder) decoder.ondequeue = null;
+                                resolve();
+                            };
+                            if (decoder) decoder.ondequeue = finish;
+                            setTimeout(finish, 8);
+                        });
+                        drainInFlightGpu(false);
+                    }
                 }
 
                 const tileData = extractTileData(bytes, parsed.idatOffset, parsed.tiles[i]);
@@ -1889,11 +2057,19 @@ export class WebCodecsHeicDecoder {
             } finally {
                 if (flushTimer !== undefined) clearTimeout(flushTimer);
             }
+
+            // Ensure all remaining 0..2 GPU tile draws have completed and released their
+            // VideoFrames before presenting the FBO and closing the decoder.
+            await waitForOldestFence(0);
+            drainInFlightGpu(true);
+
             if (decodeError) throw decodeError;
             if (glFailed || isCancelled() || decodedFrames !== parsed.tiles.length) return false;
+            if (this.glCompositor.hasError()) return false;
 
             return this.glCompositor.presentToCanvas2D(glTarget, ctx, parsed.colorSpace);
         } finally {
+            drainInFlightGpu(true);
             if (decoder && decoder.state !== 'closed') {
                 try {
                     decoder.close();
@@ -1937,6 +2113,8 @@ export class WebCodecsHeicDecoder {
         const scaleY = postRotH / parsed.rawHeight;
 
         const pendingBitmaps: Promise<void>[] = [];
+        let activeBitmapCopies = 0;
+        let bitmapWake: (() => void) | null = null;
         const drawnBitmaps: ImageBitmap[] = [];
         const fallbackFrames: WebCodecsVideoFrame[] = [];
 
@@ -1995,6 +2173,7 @@ export class WebCodecsHeicDecoder {
                             const dh = Math.max(1, dy1 - dy0);
 
                             if (canBitmap) {
+                                activeBitmapCopies++;
                                 const task = createImageBitmap(
                                     frame as unknown as ImageBitmapSource,
                                     0,
@@ -2004,6 +2183,12 @@ export class WebCodecsHeicDecoder {
                                     { resizeWidth: dw, resizeHeight: dh, resizeQuality: 'medium' }
                                 ).then(bmp => {
                                     try { frame.close(); } catch { /* ignore */ }
+                                    activeBitmapCopies = Math.max(0, activeBitmapCopies - 1);
+                                    if (bitmapWake) {
+                                        const wake = bitmapWake;
+                                        bitmapWake = null;
+                                        wake();
+                                    }
                                     if (isCancelled()) {
                                         bmp.close();
                                         return;
@@ -2022,6 +2207,12 @@ export class WebCodecsHeicDecoder {
                                     drawnBitmaps.push(bmp);
                                 }).catch(() => {
                                     try { frame.close(); } catch { /* ignore */ }
+                                    activeBitmapCopies = Math.max(0, activeBitmapCopies - 1);
+                                    if (bitmapWake) {
+                                        const wake = bitmapWake;
+                                        bitmapWake = null;
+                                        wake();
+                                    }
                                     bitmapFailed = true;
                                 });
                                 pendingBitmaps.push(task);
@@ -2075,18 +2266,36 @@ export class WebCodecsHeicDecoder {
                 if (decodeError) throw decodeError;
                 if (bitmapFailed || isCancelled()) return false;
 
-                while (decoder.decodeQueueSize >= MAX_INFLIGHT_PER_DECODER) {
+                let bitmapWaitStart = 0;
+                let bitmapPrefillCap = MAX_GPU_INFLIGHT;
+                while (
+                    activeBitmapCopies >= MAX_GPU_INFLIGHT ||
+                    decoder.decodeQueueSize + activeBitmapCopies >= bitmapPrefillCap
+                ) {
                     if (decodeError) throw decodeError;
                     if (bitmapFailed || isCancelled()) return false;
+                    if (activeBitmapCopies === 0) {
+                        if (bitmapWaitStart === 0) bitmapWaitStart = Date.now();
+                        if (
+                            decodedFrames === 0 &&
+                            bitmapPrefillCap < MAX_INITIAL_PREFILL &&
+                            Date.now() - bitmapWaitStart >= INITIAL_PREFILL_UNLOCK_MS
+                        ) {
+                            bitmapPrefillCap = MAX_INITIAL_PREFILL;
+                            continue;
+                        }
+                    }
                     await new Promise<void>(resolve => {
                         let done = false;
                         const finish = () => {
                             if (done) return;
                             done = true;
                             if (decoder) decoder.ondequeue = null;
+                            if (bitmapWake === finish) bitmapWake = null;
                             resolve();
                         };
                         if (decoder) decoder.ondequeue = finish;
+                        bitmapWake = finish;
                         setTimeout(finish, 8);
                     });
                 }
